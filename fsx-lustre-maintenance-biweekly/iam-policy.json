@@ -18,19 +18,27 @@
         "lambda:DeleteFunction",
         "lambda:GetFunction",
         "lambda:InvokeFunction",
-        "lambda:AddPermission",
-        "lambda:RemovePermission",
         "lambda:UpdateFunctionCode",
         "lambda:UpdateFunctionConfiguration"
       ],
       "Resource": "arn:aws:lambda:*:ACCOUNT_ID:function:fsx-mw-*"
     },
     {
-      "Sid": "EventBridgeManage",
+      "Sid": "EventBridgeSchedulerManage",
       "Effect": "Allow",
       "Action": [
-        "events:PutRule",
-        "events:PutTargets",
+        "scheduler:CreateSchedule",
+        "scheduler:UpdateSchedule",
+        "scheduler:DeleteSchedule",
+        "scheduler:GetSchedule",
+        "scheduler:ListSchedules"
+      ],
+      "Resource": "arn:aws:scheduler:*:ACCOUNT_ID:schedule/default/fsx-mw-*"
+    },
+    {
+      "Sid": "EventBridgeRulesCleanup",
+      "Effect": "Allow",
+      "Action": [
         "events:DeleteRule",
         "events:RemoveTargets",
         "events:DescribeRule"
@@ -41,17 +49,25 @@
       "Sid": "IAMPassRole",
       "Effect": "Allow",
       "Action": "iam:PassRole",
-      "Resource": "arn:aws:iam::ACCOUNT_ID:role/fsx-mw-lambda-role"
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/fsx-mw-lambda-role",
+        "arn:aws:iam::ACCOUNT_ID:role/fsx-mw-scheduler-role"
+      ]
     },
     {
-      "Sid": "IAMForLambdaRole",
+      "Sid": "IAMForRoles",
       "Effect": "Allow",
       "Action": [
         "iam:CreateRole",
         "iam:GetRole",
-        "iam:PutRolePolicy"
+        "iam:PutRolePolicy",
+        "iam:DeleteRole",
+        "iam:DeleteRolePolicy"
       ],
-      "Resource": "arn:aws:iam::ACCOUNT_ID:role/fsx-mw-lambda-role"
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/fsx-mw-lambda-role",
+        "arn:aws:iam::ACCOUNT_ID:role/fsx-mw-scheduler-role"
+      ]
     },
     {
       "Sid": "STSGetCallerIdentity",
