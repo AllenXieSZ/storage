@@ -174,4 +174,82 @@ OST 状态轮询印证：+26s 时 g1/g2 已 CONNECTING，**g3 仍 FULL**；+86s 
 
 ---
 
-*生成：2026-08-01（服务端变配影响）+ 2026-08-19（客户端参数 3 组对照）。*
+*生成：2026-08-01（服务端变配影响）+ 2026-08-19（客户端参数 3 组对照）+ 2026-11-28（轻度 IO 案例）。*
+
+---
+
+## 案例 2：轻度 IO 下降档 250→125（2026-11-28 实测）
+
+**测试目的**：验证在**轻度 IO 负载**下变配，OST 断连行为和高压 IO 下是否一致。
+
+**环境**：
+- FSx Lustre fs-051fb01020cd14ab1（us-east-1a, PERSISTENT_2, **1.2 TiB**，单 OST）
+- 客户端 i-01109441ee8fc8d93（t3.medium, AL2023, lustre-client 2.15.6）
+- fio 轻度读写：`randrw 70/30, bs=64k, iodepth=4, numjobs=1`（1 个线程、4 并发深度）
+
+### 时间线
+
+| 事件 | 时间 (UTC) | 说明 |
+|---|---|---|
+| 升档发起 125→250 | 08:36:49 | |
+| 升档完成 | ~08:54 | Lifecycle=AVAILABLE, Throughput=250 |
+| fio 轻度读写启动 | 09:01:32 | randrw 70/30, 64K, iodepth=4, 1 job |
+| **降档发起 250→125** | **09:02:07** | fio 运行 35 秒后发起 |
+| **OST0000 断连** | **09:02:47** | rc=-19 (ENODEV)，降档发起后 40 秒 |
+| 请求超时警告 | 09:03:11 | `ptlrpc_expire_one_request` slow reply |
+| **OST0000 恢复** | **09:03:35** | Connection restored |
+| **降档完成** | **09:12:28** | Lifecycle=AVAILABLE, Throughput=125 |
+
+### 关键结果
+
+| 指标 | 值 |
+|---|---|
+| **OST 断连时长** | **48 秒**（09:02:47 → 09:03:35） |
+| **降档总耗时** | ~10 分 21 秒 |
+| **fio 进程存活** | ✅（PID 27501/27509 全程存活，err=0） |
+| **IO 中断方式** | 挂起等待 recovery（非报错退出） |
+| **fio read max clat** | 48,814 ms（≈断连时长） |
+| **fio write max clat** | 48,814 ms |
+| **fio 平均读 IOPS** | 1,914（111 MiB/s） |
+| **fio 平均写 IOPS** | 820（47.5 MiB/s） |
+
+### dmesg 记录
+
+```
+[Sat Nov 28 09:02:47 2026] LustreError: 11-0: xvih3aev-OST0000-osc-...: operation ost_read to node 172.31.28.161@tcp failed: rc = -19
+[Sat Nov 28 09:02:47 2026] Lustre: Connection to xvih3aev-OST0000 was lost; in progress operations will wait for recovery to complete
+[Sat Nov 28 09:03:11 2026] Lustre: ptlrpc_expire_one_request: Request sent has timed out for slow reply
+[Sat Nov 28 09:03:35 2026] Lustre: Connection restored to 172.31.28.161@tcp
+```
+
+### fio 完整命令
+
+```bash
+fio --name=light-rw \
+    --directory=/mnt/lustre/fio-test \
+    --rw=randrw --rwmixread=70 \
+    --bs=64k --size=1G --numjobs=1 --iodepth=4 \
+    --direct=1 --ioengine=libaio \
+    --time_based --runtime=7200 \
+    --status-interval=10 \
+    --group_reporting
+```
+
+### 与案例 1（高压 IO）对比
+
+| 对比项 | 案例 1（高压 24h fio） | 案例 2（轻度 fio） |
+|---|---|---|
+| 文件系统容量 | 4.8 TiB | 1.2 TiB |
+| fio 负载 | 高压（17 进程） | 轻度（1 进程, iodepth=4） |
+| 变配方向 | 125↔250（双向） | 250→125（降档） |
+| **OST 断连时长** | **90–110 秒** | **48 秒** |
+| fio 进程存活 | ✅ | ✅ |
+| IO 行为 | 挂起等待 recovery | 挂起等待 recovery |
+| 应用报错 | 无 | 无（err=0） |
+
+### 结论
+
+1. **轻度 IO 和高压 IO 下，变配行为完全一致**：都触发 OST 断连 + `rc=-19` + IO 挂起 → 自动恢复，应用进程不会崩溃。
+2. **轻度 IO 断连时长更短**（48s vs 90-110s），推测因为：①文件系统容量更小（1.2T vs 4.8T），OST 数量更少（1 个 vs 多个）；②在途操作更少，recovery replay 更快。
+3. **IO 负载强度不影响"死等恢复"本质**——Lustre 客户端 recovery 机制对所有在途操作一视同仁。
+4. **生产启示不变**：在线变配无论业务负载轻重，都应安排在低峰期，应用需容忍约 1-2 分钟的 IO 停顿（挂起而非报错）。
