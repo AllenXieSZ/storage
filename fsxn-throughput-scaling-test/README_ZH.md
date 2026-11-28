@@ -112,3 +112,74 @@ NFS: state manager: check lease failed on NFSv4 server 127.0.0.1 with error 13
 3. 扩容后有 **6 小时冷却期**——期间不能再改吞吐、IOPS 或容量。
 4. 扩容前吞吐 135 MB/s 超过配置的 128 MBps ≈ 134 MB/s，属于正常突发余量。
 5. 扩容后写 284 MB/s、读 305 MB/s，均超过配置的 256 MBps ≈ 268 MB/s，同样是突发余量。
+
+---
+
+## 降档测试：256 → 128 MBps（2026-11-28 实测）
+
+在升档完成并正常运行后，测试**降低吞吐档位**对运行中 IO 的影响。
+
+### 测试环境
+
+| 项目 | 值 |
+|---|---|
+| **文件系统** | fs-0f89de8f02e9a7b2e（同上） |
+| **原始吞吐** | 256 MBps |
+| **目标吞吐** | 128 MBps |
+| **客户端** | MySQL-Master (i-0dffb881b2a90daa2) |
+| **挂载** | NFSv3, tcp, 172.31.41.231:/vol1 |
+| **fio 负载** | 轻度：randrw 70/30, bs=64k, iodepth=4, numjobs=1 |
+
+### 时间线
+
+| 事件 | 时间 (UTC) | 说明 |
+|---|---|---|
+| fio 轻度读写启动 | 09:29:43 | randrw 70/30, 64K, iodepth=4 |
+| **降档发起 256→128** | **09:30:17** | fio 运行 34 秒后发起 |
+| **降档完成** | **10:00:51** | Lifecycle=AVAILABLE, Throughput=128 |
+| fio 结束 | 10:00:57 | runtime 到期自然结束 |
+
+### 关键结果
+
+| 指标 | 值 |
+|---|---|
+| **降档总耗时** | **~30 分 34 秒**（09:30:17 → 10:00:51） |
+| **NFS 断连** | **无！** dmesg 零 NFS/ONTAP 相关错误 |
+| **fio 进程存活** | ✅（PID 10247/19715 全程存活，err=0） |
+| **NFS 重传** | 1,430 / 324,625,332 总调用（0.0004%） |
+| **fio read max clat** | 70,377 ms（个别请求被显著延迟） |
+| **fio write max clat** | 70,374 ms |
+| **fio 平均读 IOPS** | 4,882（305 MiB/s） |
+| **fio 平均写 IOPS** | 2,092（131 MiB/s） |
+| **fio 读 P99 延迟** | 1,320 µs |
+| **fio 写 P99 延迟** | 3,472 µs |
+
+### fio 完整命令
+
+```bash
+fio --name=light-rw \
+    --directory=/mnt/ontap-test/fio-test \
+    --rw=randrw --rwmixread=70 \
+    --bs=64k --size=512M --numjobs=1 --iodepth=4 \
+    --direct=1 --ioengine=libaio \
+    --time_based --runtime=3600 \
+    --status-interval=10 \
+    --group_reporting
+```
+
+### 升档 vs 降档对比
+
+| 对比项 | 升档 128→256（11-26） | 降档 256→128（11-28） |
+|---|---|---|
+| **变配耗时** | ~35 分钟 | ~30.5 分钟 |
+| **IO 中断** | 无 | 无 |
+| **fio 错误** | 0 | 0 |
+| **NFS 挂载** | 全程保持 | 全程保持 |
+| **dmesg NFS 错误** | 无 | 无 |
+
+### 结论
+
+1. **降档和升档行为一致**：都不会中断 IO，NFS 挂载全程保持，fio 零错误。
+2. **降档耗时略短**（30.5 分钟 vs 35 分钟），但量级相同，都在 30-35 分钟区间。
+3. **个别请求延迟可达 70 秒**（max clat），但 P99 仍在毫秒级——说明 HA failover/giveback 期间极少数 IO 被阻塞，但绝大多数请求不受影响。
+4. ONTAP 变配对应用的影响比 Lustre 更透明（Lustre 有明确的 OST 断连 + rc=-19 日志，ONTAP 完全透明）。

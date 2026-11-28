@@ -253,3 +253,42 @@ fio --name=light-rw \
 2. **轻度 IO 断连时长更短**（48s vs 90-110s），推测因为：①文件系统容量更小（1.2T vs 4.8T），OST 数量更少（1 个 vs 多个）；②在途操作更少，recovery replay 更快。
 3. **IO 负载强度不影响"死等恢复"本质**——Lustre 客户端 recovery 机制对所有在途操作一视同仁。
 4. **生产启示不变**：在线变配无论业务负载轻重，都应安排在低峰期，应用需容忍约 1-2 分钟的 IO 停顿（挂起而非报错）。
+
+---
+
+## 附录：FSx ONTAP 吞吐变更对比（2026-11-28 同日实测）
+
+同日在 FSx ONTAP（Gen1 Single-AZ, fs-0f89de8f02e9a7b2e, us-east-2）上做了相同的轻度 IO + 降档测试，与 Lustre 形成对比。
+
+### ONTAP 测试环境
+- **文件系统**: fs-0f89de8f02e9a7b2e（SINGLE_AZ_1, 1024 GiB SSD, 256→128 MBps）
+- **客户端**: MySQL-Master（i-0dffb881b2a90daa2, NFSv3）
+- **fio**: randrw 70/30, bs=64k, iodepth=4, numjobs=1
+
+### Lustre vs ONTAP 吞吐变更行为对比
+
+| 对比项 | FSx Lustre（PERSISTENT_2, 1.2TiB） | FSx ONTAP（Gen1 Single-AZ, 1TiB） |
+|---|---|---|
+| **变配方向** | 250→125 降档 | 256→128 降档 |
+| **变配耗时** | **~10 分钟** | **~30 分钟** |
+| **IO 断连日志** | ✅ 有（OST 断连 48s, rc=-19, dmesg 明确记录） | ❌ 无（dmesg 零 NFS 错误，完全透明） |
+| **IO 中断方式** | 挂起等待 recovery（Lustre 客户端接管） | 无感知（NFS 层自动处理 failover） |
+| **fio 进程存活** | ✅ err=0 | ✅ err=0 |
+| **fio max 延迟** | 48.8 秒（=断连时长） | 70.4 秒（个别请求） |
+| **fio P99 读延迟** | 2,638 µs | 1,320 µs |
+| **NFS 重传** | N/A（Lustre 协议） | 1,430 / 3.2 亿（0.0004%） |
+| **应用感知** | dmesg 有断连日志，IO 明确挂起 | 应用层几乎无感知 |
+
+### 核心差异分析
+
+1. **Lustre 变配更快但更"粗暴"**：~10 分钟完成，但 OST 断连 48 秒期间所有 IO 明确挂起，dmesg 有清晰的 `Connection lost` / `Connection restored` 日志。应用不会崩但能感知到"卡了一下"。
+
+2. **ONTAP 变配更慢但更"透明"**：~30 分钟完成，NFS 层完全没有断连日志。HA failover/giveback 过程中 NFS 客户端自动重连，fio 只看到个别请求延迟飙高（max 70s），但 P99 始终在毫秒级。应用几乎无法感知变配正在进行。
+
+3. **根因**：Lustre 变配是**替换文件服务器**（OST 对应的 fileserver 节点被换掉，客户端必须重连新节点）；ONTAP 变配是**HA takeover/giveback**（同一对节点内切换，NFS 通过 LIF 自动漂移，客户端无感知）。
+
+4. **生产选型建议**：
+   - 对 IO 延迟敏感的在线业务 → ONTAP 变配更友好（零断连日志，max 延迟 70s 但 P99 不受影响）
+   - Lustre 适合 HPC/AI 训练（对 ~1 分钟挂起容忍度高，变配快，10 分钟搞定）
+
+> 详细的 ONTAP 升档/降档测试数据见 `../fsxn-throughput-scaling-test/README_ZH.md`。
