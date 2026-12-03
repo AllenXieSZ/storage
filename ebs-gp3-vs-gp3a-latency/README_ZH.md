@@ -228,10 +228,88 @@ gp3-6k 的尾延迟（P99 ~1368μs, P99.9 ~4162μs）**显著高于** gp3-3k（~
 
 **这个数据点不能用来得出"gp3a 在 6K 档优于 gp3"的结论**——gp3a-6k 的绝对延迟（P99.9 ~3.3ms）与其在其他档位一致，是 gp3-6k 自身偏高。要验证此现象是否具有普遍性，需要增加更多 IOPS 档位（如 4K/5K/7K/8K）的测试。
 
+---
+
+## 追加测试：XFS + fallocate 预分配文件（2026-12-03）
+
+> 完整数据见 [RESULTS_FALLOCATE.md](RESULTS_FALLOCATE.md)
+
+### 目的
+
+验证上述裸设备的结论在**文件系统 + fallocate 预分配文件**场景下是否仍然成立。
+
+### 配置差异
+
+| 维度 | 裸设备测试（上文） | fallocate 测试 |
+|------|-------------------|----------------|
+| 写目标 | /dev/xvdf（裸设备） | /mnt/data/testfile（XFS + fallocate） |
+| 文件系统 | 无 | XFS |
+| fio --size | 100G | 95G（留空间给 XFS 元数据） |
+| 实例类型 | EC2 通用型 | m7g.xlarge (ARM64) |
+| 预处理 | 无 | mkfs.xfs + mount + fallocate -l 95G |
+
+### fio 命令
+
+```bash
+# 格式化 + 挂载 + 预分配
+sudo mkfs.xfs /dev/nvme1n1
+sudo mkdir -p /mnt/data
+sudo mount /dev/nvme1n1 /mnt/data
+sudo fallocate -l 95G /mnt/data/testfile
+
+# fio（每配置 3 轮 × 30 分钟）
+fio --name=randwrite-latency \
+    --ioengine=libaio --direct=1 \
+    --rw=randwrite --bs=16k \
+    --iodepth=1 --numjobs=1 \
+    --size=95G --runtime=1800 --time_based \
+    --filename=/mnt/data/testfile \
+    --output-format=json
+```
+
+### 关键结果（R2+R3 稳态均值对比）
+
+| IOPS 档 | 维度 | 裸设备 gp3 | 裸设备 gp3a | 裸设备倍率 | fallocate gp3 | fallocate gp3a | fallocate 倍率 |
+|---------|------|-----------|------------|-----------|--------------|---------------|---------------|
+| 3K | P99.9 | ~1,432μs | ~3,261μs | **2.3x** | ~1,294μs | ~1,106μs | **0.85x** |
+| 3K | P99.99 | ~2,621μs | ~9,765μs | **3.7x** | ~2,851μs | ~1,778μs | **0.62x** |
+| 6K | P99.9 | ~4,284μs | ~3,228μs | 0.75x | ~3,031μs | ~1,344μs | **0.44x** |
+| 6K | P99.99 | ~8,733μs | ~9,241μs | 1.06x | ~6,160μs | ~2,818μs | **0.46x** |
+| 10K | P99.9 | ~1,720μs | ~3,179μs | **1.8x** | ~1,057μs | ~1,352μs | **1.28x** |
+| 10K | P99.99 | ~3,015μs | ~7,865μs | **2.6x** | ~1,450μs | ~2,212μs | **1.53x** |
+
+### 结论对比
+
+| 维度 | 裸设备结论 | fallocate 结论 | 是否一致？ |
+|------|-----------|---------------|-----------|
+| P50/Mean | gp3 ≈ gp3a | gp3 ≈ gp3a | ✅ 一致 |
+| P99 | gp3 ≈ gp3a | gp3 ≈ gp3a | ✅ 一致 |
+| P99.9 | gp3a >> gp3（1.8-2.3x） | gp3a ≈ gp3（甚至更低） | ❌ 不一致 |
+| P99.99 | gp3a >> gp3（2.6-3.7x） | gp3a ≈ gp3（差距大幅缩小） | ❌ 不一致 |
+| gp3-6k 偏高 | 是（P99.9 ~4.2ms） | 是（P99.9 ~3.0ms，仍三档最高） | ✅ 一致 |
+
+### 核心发现
+
+1. **P50/Mean 两种测试都一致**：gp3 ≈ gp3a，差异 <1%
+
+2. **fallocate 下 gp3a 尾延迟不再显著高于 gp3**：裸设备测试中 gp3a P99.9 是 gp3 的 1.8-2.3x，P99.99 是 2.6-3.7x；**fallocate 测试中 gp3a 在 3K/6K 档反而比 gp3 更低**，10K 档差距也大幅缩小（1.3-1.5x）
+
+3. **推测原因（未实测）**：XFS 日志（journal）和 extent 映射查找引入的 CPU 时间可能"抬高了底噪"，稀释了 gp3/gp3a 底层存储的尾延迟差异。也可能与两次测试时间不同（EBS 后端负载差异）有关。
+
+4. **实际意义**：大多数应用写文件系统而非裸设备。**如果写的是预分配好的文件（如数据库预分配数据文件），gp3 和 gp3a 的尾延迟差异可能比裸设备测试结果小得多。**
+
 ## 复现步骤
 
+### 裸设备测试
 1. 在 us-east-1 创建 EC2 实例，确保实例类型 EBS 带宽 ≥ 卷配置吞吐
 2. 创建 gp3/gp3a 100 GiB 卷并挂载为 `/dev/xvdf`
 3. 等待卷初始化完成（首次访问可能有初始化延迟）
-4. 运行上述 fio 命令
+4. 运行上述 fio 命令（`--filename=/dev/xvdf`）
 5. 从 JSON 输出提取 `clat_ns` 中的 percentile 数据
+
+### fallocate 测试
+1. 在 us-east-1 创建 EC2 实例（m7g.xlarge 或类似）
+2. 创建 gp3/gp3a 100 GiB 卷
+3. `mkfs.xfs` 格式化 → 挂载 → `fallocate -l 95G` 预分配
+4. 运行 fio（`--filename=/mnt/data/testfile --size=95G`）
+5. 从 JSON 输出提取结果
