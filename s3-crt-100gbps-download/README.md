@@ -100,3 +100,131 @@ cd python && python3 s3_download.py threads   # 多线程(GIL)
 Python 方案里的 **awscrt** 以及各语言 SDK 的高性能传输底座，都建立在 AWS CRT（Common Runtime）这套 C 库之上。其中 **aws-c-s3** 负责 S3 的并行分片/自动多连接传输，是打满带宽的关键组件；下层依赖 `aws-c-http` / `aws-c-io` / `s2n`（TLS）/ `aws-c-common` 等。各语言（Rust/Java/Go/Python）通过 CRT Bindings 复用同一套 C 实现。
 
 ![AWS CRT 依赖架构](aws-crt-dependency-architecture.jpg)
+
+---
+
+## 附录2：小文件读取吞吐对比 —— S3 SDK vs Mountpoint-S3（2026-12-09 实测）
+
+前面测的是**单个 100GB 大文件**的下载吞吐极限。实际场景中还有一种常见模式：**大量小文件并发读取**（如推理时加载大量配置/特征文件、数据湖中读取大量 Parquet 分片等）。
+
+这里补充一组测试：**2000 个 4MB 文件（共 7.8 GB）**，对比 S3 SDK 直读 vs Mountpoint-S3（FUSE 挂载后 POSIX read），看不同语言/方法的吞吐差异。
+
+### 测试环境
+
+| 项 | 配置 |
+|----|------|
+| 实例类型 | **c6i.2xlarge** |
+| vCPU / 内存 | 8 vCPU / 16 GiB RAM |
+| 网卡 | **Up to 12.5 Gbps**（~1526 MB/s） |
+| OS | Amazon Linux 2023 |
+| Java | Corretto 17 / AWS SDK v2 (s3 2.32.6 + apache-client) |
+| Python | 3.9 / boto3 1.42.97 + awscrt 0.37.0 |
+| Mountpoint | mount-s3 1.25.0（`--read-only`，默认配置） |
+| 测试数据 | 2000 个 4MB 随机文件，同一 prefix 下（`testdata/`） |
+| 读取方式 | 全量读入内存，不落盘（纯测 S3→内存传输） |
+
+### 结果总览
+
+#### Java SDK vs Mountpoint
+
+| 线程数 | Java SDK | Mountpoint | SDK/Mount |
+|--------|----------|------------|-----------|
+| 16 | 855 MB/s (6.7 Gbps) | 287 MB/s (2.2 Gbps) | 3.0x |
+| **32** | **1466 MB/s (11.5 Gbps)** | 298 MB/s (2.3 Gbps) | **4.9x** |
+| 64 | 1421 MB/s (11.1 Gbps) | 293 MB/s (2.3 Gbps) | 4.8x |
+| 128 | 1418 MB/s (11.1 Gbps) | 293 MB/s (2.3 Gbps) | 4.8x |
+| 256 | 1430 MB/s (11.2 Gbps) | 300 MB/s (2.3 Gbps) | 4.8x |
+
+**Java SDK 32 线程即打满 12.5 Gbps 网卡（11.5 Gbps = 92% 线速）。**
+
+#### Python boto3 vanilla vs CRT Transfer vs Mountpoint
+
+| 线程数 | boto3 vanilla | CRT Transfer | Mountpoint | CRT/vanilla |
+|--------|--------------|--------------|------------|-------------|
+| 16 | 535 MB/s (4.2 Gbps) | 319 MB/s (2.5 Gbps) | 293 MB/s (2.3 Gbps) | 0.60x |
+| 32 | 535 MB/s (4.2 Gbps) | 301 MB/s (2.4 Gbps) | 298 MB/s (2.3 Gbps) | 0.56x |
+| 64 | 517 MB/s (4.0 Gbps) | 269 MB/s (2.1 Gbps) | 295 MB/s (2.3 Gbps) | 0.52x |
+| 128 | 480 MB/s (3.7 Gbps) | 263 MB/s (2.0 Gbps) | 290 MB/s (2.3 Gbps) | 0.55x |
+
+**Python CRT Transfer 在小文件场景反而比 vanilla 慢 40-48%，甚至不如 Mountpoint。**
+
+### 五种方法排名（c6i.2xlarge, 2000 x 4MB）
+
+| 排名 | 方法 | 最佳吞吐 | 打满 12.5G? | 瓶颈 |
+|------|------|---------|------------|------|
+| 🥇 | **Java SDK 32 线程** | **1466 MB/s (11.5 Gbps)** | ✅ 92% | 网卡 |
+| 🥈 | Python boto3 vanilla 16 线程 | 535 MB/s (4.2 Gbps) | ❌ 34% | GIL |
+| 🥉 | Python CRT Transfer 16 线程 | 319 MB/s (2.5 Gbps) | ❌ 20% | CRT 小文件调度开销 |
+| 4 | Mountpoint (任何语言/线程) | ~300 MB/s (2.3 Gbps) | ❌ 19% | FUSE |
+| 5 | Python 加线程(32-128) | 480-535 MB/s | ❌ | GIL 饱和，加线程无效 |
+
+### 关键结论
+
+1. **Java 无 GIL，线程翻倍吞吐真的翻倍**：16→32 线程从 855→1466 MB/s（+71%），直到打满网卡。Python 16 线程就到顶（GIL），翻倍到 128 线程反而更慢。
+
+2. **Mountpoint ~300 MB/s 天花板与客户端语言无关**：Java 读 Mountpoint 也是 ~300 MB/s，Python 读也是 ~300 MB/s。瓶颈在 FUSE 内核模块的用户态↔内核态上下文切换，不在调用方。
+
+3. **CRT Transfer Manager 对小文件反而更慢**（比 vanilla 慢 40-48%）：CRT 是为大文件分片并行下载设计的；对 4MB 小文件，每个文件都要经过 C→Python 回调 + 连接池调度器 + multipart 判断逻辑，这些开销占比反而高于直接 `get_object().read()` 的简单路径。
+
+4. **Python `get_object().read()` 对小文件是最优 Python 方案**：一个 HTTP GET 拿完整个 4MB，连接池简单复用，没有分片/回调开销。但被 GIL 封顶在 ~535 MB/s。
+
+5. **大文件 vs 小文件，最优方案不同**：
+   - **大文件（100MB+）**：CRT / 手动分片并行 >> vanilla（CRT 有优势）
+   - **小文件（<10MB）**：vanilla `get_object()` > CRT Transfer（CRT 反而是累赘）
+   - **两种场景**：Java/Rust/Go 都能打满网卡，Python 都打不满
+
+### Mountpoint-S3 的 ~300 MB/s 瓶颈分析
+
+Mountpoint 走 Linux FUSE，每次 `read()` 的完整路径：
+
+```
+应用层 read() → 内核 VFS → FUSE 内核模块 → /dev/fuse → 
+mount-s3 用户态进程（Rust）→ S3 HTTP GET → 数据回传 → 
+/dev/fuse → 内核 → 拷贝到应用层 buffer
+```
+
+关键开销：
+- **两次用户态↔内核态切换**（应用→内核→FUSE daemon→内核→应用）
+- **数据拷贝**：S3 响应体 → FUSE daemon buffer → 内核 → 应用 buffer（至少 2-3 次拷贝）
+- **FUSE 请求序列化**：FUSE 对同一文件的读请求有排队/调度开销
+
+这些开销对大文件可以被 readahead/prefetch 摊薄，但对 2000 个独立小文件（每个 4MB），每个文件都要完整走一遍这条路径，prefetch 刚预取就读完了。
+
+### 实践建议（小文件场景）
+
+- **要吞吐 → Java/Rust/Go SDK 直读**，能打满网卡
+- **必须用 Python → `get_object().read()` 多线程**，别用 CRT Transfer，接受 ~500 MB/s 的 GIL 天花板
+- **必须用 Mountpoint（POSIX 兼容需求）→ 接受 ~300 MB/s**，加线程/换语言都没用，瓶颈在 FUSE
+- **混合场景**：大文件用 CRT，小文件用 vanilla `get_object()`，别一刀切
+
+### 小文件测试代码
+
+```
+small-files-bench/
+  S3VsMountBench.java       Java 测试（SDK v2 + Mountpoint Files.readAllBytes）
+  s3_small_files_bench.py   Python 测试（vanilla / CRT Transfer / Mountpoint）
+```
+
+**复现：**
+```bash
+# 准备数据（2000 x 4MB）
+dd if=/dev/urandom of=/tmp/4mb.bin bs=4M count=1
+seq 0 1999 | xargs -P 30 -I{} bash -c \
+  'aws s3 cp /tmp/4mb.bin s3://$S3_BUCKET/testdata/file_$(printf "%04d" {}).bin --quiet'
+
+# 挂载 Mountpoint
+mount-s3 $S3_BUCKET /mnt/s3mp --region us-east-2 --read-only
+
+# Java
+cd small-files-bench
+# 把 S3VsMountBench.java 放入 Maven 项目编译，或直接用 javac + 手动加 SDK jar
+export S3_BUCKET=your-bucket
+java -Xmx4g -cp s3bench.jar S3VsMountBench
+
+# Python
+pip install boto3 awscrt
+export BUCKET=your-bucket
+python3 s3_small_files_bench.py
+```
+
+> 测试实例（c6i.2xlarge）+ S3 测试数据测完已清理。
