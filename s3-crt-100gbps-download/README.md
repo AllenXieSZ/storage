@@ -190,19 +190,83 @@ mount-s3 用户态进程（Rust）→ S3 HTTP GET → 数据回传 →
 
 这些开销对大文件可以被 readahead/prefetch 摊薄，但对 2000 个独立小文件（每个 4MB），每个文件都要完整走一遍这条路径，prefetch 刚预取就读完了。
 
+### Python GIL 瓶颈验证：多进程绕过 GIL 后接近打满网卡
+
+前面测试中 Python 多线程被 GIL 锁在 ~530 MB/s，加线程无效。为验证 GIL 确实是瓶颈，将 `ThreadPoolExecutor` 换成 `ProcessPoolExecutor`（每个进程独立 GIL），**其余代码完全不变**：
+
+#### 多线程 vs 多进程实测（c6i.2xlarge, 8 vCPU, 12.5 Gbps）
+
+| Workers | SDK 多线程 | SDK 多进程 | Mount 多线程 | Mount 多进程 |
+|---------|-----------|-----------|-------------|-------------|
+| 16 | 532 MB/s (4.2 Gbps) | **1072 MB/s (8.4 Gbps)** | 310 MB/s (2.4 Gbps) | 303 MB/s (2.4 Gbps) |
+| **32** | 514 MB/s (4.0 Gbps) | **1336 MB/s (10.4 Gbps)** | 305 MB/s (2.4 Gbps) | 304 MB/s (2.4 Gbps) |
+| 64 | 491 MB/s (3.8 Gbps) | ❌ SSL 连接池爆了 | — | — |
+
+#### 关键结论
+
+1. **多进程 32W = 1336 MB/s，多线程 32T = 514 MB/s → 多进程快 2.6 倍**，同样的代码、同样的 boto3、同样的 S3，只改了 Executor 类型。**这就是 GIL 是瓶颈的铁证。**
+
+2. **Python 多进程 32W（1336 MB/s）达到 Java 32T（1466 MB/s）的 91%**，接近打满 12.5 Gbps 网卡（87.5%）。绕过 GIL 后 Python 的网络 IO 性能跟 Java 是同一个量级。
+
+3. **Mountpoint 多进程 vs 多线程没有任何变化**（303 vs 305 MB/s）——FUSE 瓶颈不是 GIL，是内核态↔用户态切换，换多进程也没用。
+
+4. **64 进程时 SSL 连接池爆了**（`ssl.SSLError: record layer failure`）——每个进程独立创建 SSL 连接，8 vCPU 机器开 64 个并发 SSL 会话超出了系统负载。**多进程的最佳并发度 ≈ vCPU 数的 2-4 倍**。
+
+#### GIL 为什么影响"I/O bound"的网络读？
+
+常见误解："GIL 在 I/O 等待时会释放，所以网络 I/O 多线程不受 GIL 影响"。
+
+**实际情况**：GIL 确实在 socket `recv()` 等待网络数据时释放，但每次读完一个 chunk 后，要在 **Python 层拼接 bytes 对象、解析 HTTP headers、内存分配/引用计数更新**——这些都需要持有 GIL。对 4MB 文件，urllib3 用 64KB buffer 循环读取，每个文件要经过 ~60 次"释放 GIL→等网络→获取 GIL→Python 处理"循环。**16 个线程同时做这件事，GIL 竞争成为瓶颈**。
+
+```
+每个线程的 Body.read() 循环:
+  ┌─ 获取 GIL (等待其他线程释放)   ← 串行瓶颈
+  │  构造 HTTP 请求 / 解析 headers
+  │  释放 GIL
+  │  socket.recv(64KB)              ← 并行（等网络）
+  │  获取 GIL                       ← 串行瓶颈
+  │  bytes 拼接 / 引用计数更新
+  └─ 循环 ~60 次（4MB / 64KB）
+```
+
+多进程的每个 worker 有独立的 Python 解释器和 GIL，彻底消除了竞争。代价是每个进程要独立创建 boto3 client / SSL 连接池，内存和初始化开销更大。
+
+#### Python 绕过 GIL 的方法总结
+
+| 方法 | 效果 | 适用场景 | 注意事项 |
+|------|------|---------|---------|
+| **multiprocessing / ProcessPoolExecutor** | ✅ 实测 2.6x 提升，接近打满网卡 | 通用，当前最可靠的方案 | 进程数建议 2-4x vCPU；独立连接池内存开销大；进程太多 SSL 会爆 |
+| **Python 3.13+ Free-threaded（PEP 703）** | ⚠️ 实验性，默认关闭 | 未来方向 | 需要 `python3.13t` 专门构建；大量 C 扩展（包括 boto3 依赖的 botocore/urllib3）还不兼容；**目前不可用于生产** |
+| **awscrt（C Runtime）** | ❌ 对小文件反而更慢 | 仅限大文件（100MB+）的 `download_file()` | 大文件分片并行走 C 层可绕 GIL；小文件回调回 Python 还是受 GIL + 调度开销双重限制 |
+| **asyncio + aiohttp** | ⚠️ 理论可行，未测 | 单线程事件循环，避免 GIL 竞争 | 但也不能多核；Python 层处理仍是瓶颈；需要改写为 async 代码 |
+| **换语言（Java/Rust/Go）** | ✅ 最优解 | 对吞吐有极致要求 | Java 32 线程直接打满网卡，代码量和 Python 差不多 |
+
+### 更新后的全部方法排名（c6i.2xlarge, 2000 x 4MB）
+
+| 排名 | 方法 | 最佳吞吐 | 占网卡% | 瓶颈 |
+|------|------|---------|--------|------|
+| 🥇 | Java SDK 32 线程 | 1466 MB/s (11.5 Gbps) | 92% | 网卡 |
+| 🥈 | **Python 多进程 32W** | **1336 MB/s (10.4 Gbps)** | **87%** | 进程间开销 |
+| 🥉 | Python 多线程 16T | 532 MB/s (4.2 Gbps) | 34% | GIL |
+| 4 | Python CRT Transfer 16T | 319 MB/s (2.5 Gbps) | 20% | CRT 小文件调度 + GIL |
+| 5 | Mountpoint（任何方式） | ~305 MB/s (2.4 Gbps) | 19% | FUSE |
+
 ### 实践建议（小文件场景）
 
-- **要吞吐 → Java/Rust/Go SDK 直读**，能打满网卡
-- **必须用 Python → `get_object().read()` 多线程**，别用 CRT Transfer，接受 ~500 MB/s 的 GIL 天花板
-- **必须用 Mountpoint（POSIX 兼容需求）→ 接受 ~300 MB/s**，加线程/换语言都没用，瓶颈在 FUSE
-- **混合场景**：大文件用 CRT，小文件用 vanilla `get_object()`，别一刀切
+- **最优解 → Java/Rust/Go SDK 直读**，能打满网卡，代码简单
+- **必须用 Python → `ProcessPoolExecutor` + `get_object().read()`**，32 进程可达 ~10 Gbps（网卡的 87%），是 Python 最优方案
+- **Python 多线程只适合对吞吐要求不高的场景**（< 4 Gbps 够用就行），代码最简单
+- **CRT Transfer 别用在小文件上**，对大文件（100MB+）才有优势
+- **Mountpoint 适合需要 POSIX 兼容的场景**，接受 ~300 MB/s 天花板，加线程/换语言/换多进程都没用
+- **混合场景**：大文件用 CRT `download_file()`，小文件用多进程 `get_object().read()`
 
 ### 小文件测试代码
 
 ```
 small-files-bench/
-  S3VsMountBench.java       Java 测试（SDK v2 + Mountpoint Files.readAllBytes）
-  s3_small_files_bench.py   Python 测试（vanilla / CRT Transfer / Mountpoint）
+  S3VsMountBench.java          Java 测试（SDK v2 + Mountpoint Files.readAllBytes）
+  s3_small_files_bench.py      Python 测试（vanilla / CRT Transfer / Mountpoint）
+  s3_multiproc_bench.py        Python 多线程 vs 多进程 vs Mountpoint 对比
 ```
 
 **复现：**
@@ -217,14 +281,16 @@ mount-s3 $S3_BUCKET /mnt/s3mp --region us-east-2 --read-only
 
 # Java
 cd small-files-bench
-# 把 S3VsMountBench.java 放入 Maven 项目编译，或直接用 javac + 手动加 SDK jar
 export S3_BUCKET=your-bucket
 java -Xmx4g -cp s3bench.jar S3VsMountBench
 
-# Python
-pip install boto3 awscrt
+# Python 多线程/CRT
 export BUCKET=your-bucket
+pip install boto3 awscrt
 python3 s3_small_files_bench.py
+
+# Python 多进程 vs 多线程 (验证 GIL)
+python3 s3_multiproc_bench.py
 ```
 
 > 测试实例（c6i.2xlarge）+ S3 测试数据测完已清理。
