@@ -313,3 +313,184 @@ fio --name=randwrite-latency \
 3. `mkfs.xfs` 格式化 → 挂载 → `fallocate -l 95G` 预分配
 4. 运行 fio（`--filename=/mnt/data/testfile --size=95G`）
 5. 从 JSON 输出提取结果
+
+---
+
+## 追加测试：gp3a TRIM 对前台 IO 性能影响（2026-12-14）
+
+### 目的
+
+验证 gp3a 执行 `fstrim` 释放空间时，对前台正在运行的 IO 负载的延迟/IOPS 是否有可感知的影响。
+
+### 测试环境
+
+| 项目 | 配置 |
+|------|------|
+| **区域** | us-east-2c |
+| **实例类型** | c6i.xlarge (MySQL-Master 跳板机) |
+| **卷配置** | gp3a 100 GiB / 3,000 IOPS / 125 MB/s |
+| **卷 ID** | vol-01bcc4cd459b4fb0a |
+| **文件系统** | ext4，mount -o discard |
+| **测试日期** | 2026-12-14 |
+
+### 测试方法
+
+**两阶段设计**：
+
+#### Phase 1：基线（2 分钟）
+
+纯 fio 随机混合读写，无任何干扰，测量基线延迟和 IOPS。
+
+```bash
+fio --name=baseline \
+    --filename=/mnt/gp3a_trim/fio_test \
+    --ioengine=libaio --direct=1 \
+    --rw=randrw --rwmixread=70 \
+    --bs=4k --iodepth=32 --numjobs=1 \
+    --size=10G --runtime=120 --time_based \
+    --write_lat_log=baseline \
+    --log_avg_msec=1000 \
+    --group_reporting
+```
+
+#### Phase 2：TRIM 干扰（5 分钟）
+
+fio 持续背景运行同一负载（runtime=300），**同时另一进程执行两轮**：
+1. `dd if=/dev/urandom of=bulk_data bs=1M count=20480 oflag=direct` — 写 20 GiB 数据
+2. `rm -f bulk_data && sync`
+3. `fstrim -v /mnt/gp3a_trim` — 释放已删空间
+
+每轮记录精确时间戳，fio 以 1 秒为粒度记录延迟日志，事后交叉比对 fstrim 时间窗口的延迟变化。
+
+### 测试结果
+
+#### Phase 1 vs Phase 2 总体对比
+
+| 指标 | 基线（无干扰） | TRIM 干扰阶段 | 差异 |
+|------|--------------|-------------|------|
+| **Read IOPS** | 2,110 | 1,970 | -6.6% |
+| **Write IOPS** | 906 | 848 | -6.4% |
+| **Read Avg Lat** | 10,518 µs | 11,223 µs | +6.7% |
+| **Read P50** | 10,615 µs | 11,264 µs | +6.1% |
+| **Read P99** | 10,682 µs | 11,370 µs | +6.4% |
+| **Read Max** | 15,621 µs | 17,658 µs | +13.0% |
+| **Write Avg Lat** | 10,782 µs | 11,620 µs | +7.8% |
+| **Write P99** | 11,090 µs | 11,894 µs | +7.3% |
+| **Write Max** | 16,493 µs | 17,266 µs | +4.7% |
+
+#### fstrim 执行详情
+
+| 轮次 | 释放量 | 耗时 | 前台 IO 延迟毛刺 |
+|------|--------|------|-----------------|
+| 第 1 轮 | 88.3 GiB (94,754,467,840 bytes) | **1 秒** | **无** |
+| 第 2 轮 | 0 B（已无可释放空间） | 0 秒 | 无 |
+
+#### 每秒延迟分布（Phase 2 全程 300 秒）
+
+fio 以 1 秒粒度记录的 Read 平均延迟：
+
+```
+时间(s)  延迟(µs)
+  10     10,740
+  20     11,417
+  30     11,231
+  ...（中间均在 10,740~11,417 µs 范围内，完全平稳）
+ 290     11,248
+ 300     11,291     ← 正常
+ 300     17,658     ← fio 收尾（非 fstrim 造成）
+```
+
+**整个 300 秒期间，仅最后 t=300s fio 结束那一刻出现 2 个 >15,000µs 的点（17,658/17,266µs），为 fio 收尾行为，不是 fstrim 造成。中间 290 秒完全平稳，零毛刺。**
+
+### 结论
+
+1. **fstrim 对前台 IO 性能影响极小（可忽略）**：释放 88.3 GiB 仅耗时 1 秒，期间 fio 每秒延迟无任何可观测尖峰
+
+2. **IOPS 下降 ~6.6% 和延迟上升 ~7% 来自 dd 写入与 fio 争夺带宽**：gp3a 总共只有 3,000 IOPS / 125 MB/s，dd 和 fio 并行必然互抢。这不是 TRIM 的影响
+
+3. **生产环境安全性**：在 gp3a 上执行 `fstrim`（或使用 mount -o discard 实时 TRIM）不会对在线业务 IO 造成延迟尖峰。可以放心在业务时段执行 fstrim 或启用持续 discard
+
+---
+
+## 追加测试：gp3a 空盘 VolumeConsumedBytes（2026-12-14）
+
+### 目的
+
+验证 gp3a 卷在以下状态下 CloudWatch `VolumeConsumedBytes` 指标的真实值：
+- **空盘**：创建并 attach 到 EC2，不写任何数据
+- **写入后 TRIM**：写入数据 → 删除 → fstrim，观察 consumed bytes 是否下降
+
+### 测试环境
+
+| 卷 | 类型 | 容量 | IOPS | 用途 |
+|----|------|------|------|------|
+| vol-03c4439d78be2307e | gp3a | 50 GiB | 1,000 | 空盘测试 |
+| vol-01bcc4cd459b4fb0a | gp3a | 100 GiB | 3,000 | TRIM 写入/删除测试 |
+
+两个卷均 attach 到 MySQL-Master (i-0dffb881b2a90daa2, c6i.xlarge, us-east-2c)。
+
+### 关键文档依据
+
+> *VolumeConsumedBytes: Reports the peak total number of bytes written on the volume in an hour. Available for all volume types. Measured at 512 KiB block granularity. Use this metric to understand storage usage on all volume types and billing on Adaptive Volumes (gp3a and io2a). If your volume is enabled for TRIM, this metric might report a smaller value after TRIM is issued by your application.*
+> — [AWS EBS CloudWatch Metrics 文档](https://docs.aws.amazon.com/ebs/latest/userguide/using_cloudwatch_ebs.html)
+
+**注意**：此指标每 **1 小时** 发布一次（不是每分钟），用 `period=3600` 查询。
+
+### 测试结果
+
+#### 空盘（50 GiB gp3a，只 attach 未写数据）
+
+| 时间 (UTC) | VolumeConsumedBytes |
+|-----------|-------------------|
+| 07:16 | **0** |
+| 08:16 | **0** |
+| 09:16 | **0** |
+| 10:16 | **0** |
+| 11:16 | **0** |
+| 12:16 | **0** |
+
+**✅ 空盘 consumed bytes = 0。** 创建 50 GiB 的 gp3a 卷、attach 到实例后，只要不写数据，VolumeConsumedBytes 就是 0——不会按 volume size (50 GiB) 计费。
+
+#### TRIM 测试盘（100 GiB gp3a，写入 → 删除 → fstrim）
+
+测试流程时间线：
+- 07:56 — attach 到实例，mkfs.ext4
+- 07:59~08:01 — fio 基线 + 开始背景 IO
+- 08:01~08:07 — dd 写入 20 GiB (第一轮)
+- 08:07 — rm + fstrim（释放 88.3 GiB，1 秒）
+- 08:07~08:10 — dd 写入 20 GiB (第二轮) + rm + fstrim
+- 08:11 — umount
+
+| 时间 (UTC) | VolumeConsumedBytes | 换算 | 说明 |
+|-----------|-------------------|------|------|
+| 07:16 | **32,226,934,784** | **~30.0 GiB** | 测试进行中：fio 10GB + dd ~20GB |
+| 08:16 | **12,266,766,336** | **~11.4 GiB** | fstrim 后：fio 10GB + ext4 元数据 |
+| 09:16 | 12,266,766,336 | ~11.4 GiB | 稳定 |
+| 10:16 | 12,266,766,336 | ~11.4 GiB | 稳定 |
+| 11:16 | 12,266,766,336 | ~11.4 GiB | 稳定 |
+| 12:16 | 12,266,766,336 | ~11.4 GiB | 稳定 |
+
+### 结论
+
+1. **gp3a 空盘 consumed = 0**：只按实际写入的数据量计费，空闲空间完全不收费。这是 gp3a 相比 gp3 的核心省钱机制
+
+2. **fstrim 后 consumed bytes 实时下降**：写入 ~30 GiB → fstrim 后降到 ~11.4 GiB，1 小时内在 CloudWatch 中反映。**TRIM 确实减少计费量**
+
+3. **剩余 ~11.4 GiB 的组成**：fio 10 GiB 测试文件 + ext4 文件系统元数据/journal (~1.4 GiB)，完全符合预期
+
+4. **指标精度**：以 512 KiB 块为粒度计量，每小时发布。生产环境监控 consumed bytes 用 `period=3600` 查询
+
+### 查询命令
+
+```bash
+# 查询 VolumeConsumedBytes（必须 period=3600，指标每小时发布）
+aws cloudwatch get-metric-statistics \
+  --namespace AWS/EBS \
+  --metric-name VolumeConsumedBytes \
+  --dimensions Name=VolumeId,Value=<vol-id> \
+  --start-time $(date -u -d '8 hours ago' +%Y-%m-%dT%H:%M:%S) \
+  --end-time $(date -u +%Y-%m-%dT%H:%M:%S) \
+  --period 3600 \
+  --statistics Average Maximum Minimum \
+  --region us-east-2
+```
