@@ -1,0 +1,50 @@
+# 原始输出（fio JSON 汇总，单位 us）
+
+## Multi-AZ QD 扫描 - 重启前（2026-12-20 15:17 UTC）
+lat_4k_qd1    iops=     532 bw=   2.1MB/s clat_avg=   1871us p50=  1864 p90=  1912 p99=  1960 p99.9=  8032 p99.99=  8032 max=   8104
+lat_16k_qd1   iops=     500 bw=   7.8MB/s clat_avg=   1989us p50=  1976 p90=  2024 p99=  2096 p99.9=  8896 p99.99=  8896 max=  93824
+iops_4k_qd2   iops=    1055 bw=   4.1MB/s clat_avg=   1888us p50=  1864 p90=  1928 p99=  2096 p99.9=  8160 p99.99=  8160 max=   8591
+iops_4k_qd4   iops=    2107 bw=   8.2MB/s clat_avg=   1893us p50=  1880 p90=  1944 p99=  2128 p99.9=  9280 p99.99=  9280 max=  14871
+iops_4k_qd8   iops=    2998 bw=  11.7MB/s clat_avg=   2659us p50=  2672 p90=  2768 p99=  3280 p99.9=  9280 p99.99=  9280 max=  11101
+iops_4k_qd16  iops=    2998 bw=  11.7MB/s clat_avg=   5328us p50=  5344 p90=  5856 p99=  7328 p99.9= 12096 p99.99= 12096 max=  13789
+iops_4k_qd32  iops=    2998 bw=  11.7MB/s clat_avg=  10665us p50= 10688 p90= 13248 p99= 16064 p99.9= 19840 p99.99= 19840 max=  22523
+iops_4k_qd64  iops=    2997 bw=  11.7MB/s clat_avg=  21331us p50= 21376 p90= 27008 p99= 30592 p99.9= 36096 p99.99= 36096 max=  42065
+
+## Multi-AZ QD 扫描 - 重启后（2026-12-20 15:35 UTC）
+lat_4k_qd1    iops=     531 bw=   2.1MB/s clat_avg=   1873us p50=  1864 p90=  1912 p99=  1960 p99.9=  7968 p99.99=  7968 max=   9422
+lat_16k_qd1   iops=     502 bw=   7.8MB/s clat_avg=   1978us p50=  1976 p90=  2024 p99=  2096 p99.9=  6624 p99.99=  6624 max=   9316
+iops_4k_qd2   iops=    1064 bw=   4.2MB/s clat_avg=   1873us p50=  1864 p90=  1928 p99=  2008 p99.9=  7520 p99.99=  7520 max=  20956
+iops_4k_qd4   iops=    2123 bw=   8.3MB/s clat_avg=   1879us p50=  1880 p90=  1928 p99=  2008 p99.9=  7392 p99.99=  7392 max=  15338
+iops_4k_qd8   iops=    2998 bw=  11.7MB/s clat_avg=   2660us p50=  2672 p90=  2768 p99=  2864 p99.9=  9408 p99.99=  9408 max=  10623
+iops_4k_qd16  iops=    2998 bw=  11.7MB/s clat_avg=   5329us p50=  5344 p90=  5984 p99=  7328 p99.9= 10560 p99.99= 10560 max=  12127
+iops_4k_qd32  iops=    2998 bw=  11.7MB/s clat_avg=  10667us p50= 10688 p90= 12736 p99= 15936 p99.9= 19072 p99.99= 19072 max=  22979
+iops_4k_qd64  iops=    2997 bw=  11.7MB/s clat_avg=  21257us p50= 21120 p90= 25984 p99= 30336 p99.9= 37120 p99.99= 37120 max=  47534
+
+## 单 AZ vs Multi-AZ 对照 - 第 1 轮（2026-12-21 00:08 UTC）
+maz_16k_qd1_r1     iops=   502 avg=  1978 p50= 1976 p90= 2024 p99= 2064 p99.9=  3536 max=  8704
+maz_16k_qd1_r2     iops=   501 avg=  1983 p50= 1976 p90= 2024 p99= 2096 p99.9=  4640 max=  9339
+maz_4k_qd1_r1      iops=   532 avg=  1871 p50= 1864 p90= 1912 p99= 1960 p99.9=  2608 max= 10283
+maz_4k_qd1_r2      iops=   530 avg=  1877 p50= 1864 p90= 1912 p99= 1992 p99.9=  4704 max= 11767
+maz_4k_qd8         iops=  2998 avg=  2659 p50= 2672 p90= 2736 p99= 2864 p99.9=  6560 max= 10943
+saz_16k_qd1_r1     iops=  1003 avg=   985 p50=  980 p90= 1032 p99= 1096 p99.9=  3472 max= 10447
+saz_16k_qd1_r2     iops=  1000 avg=   989 p50=  988 p90= 1032 p99= 1080 p99.9=  2480 max=  8104
+saz_4k_qd1_r1      iops=  1125 avg=   879 p50=  876 p90=  916 p99= 1048 p99.9=  4320 max= 21276
+saz_4k_qd1_r2      iops=  1123 avg=   882 p50=  884 p90=  916 p99=  980 p99.9=  2256 max=  7967
+saz_4k_qd8         iops=  2998 avg=  2659 p50= 2672 p90= 2768 p99= 3504 p99.9=  6304 max= 10125
+
+## 单 AZ vs Multi-AZ 对照 - 第 2 轮（2026-12-21 00:22 UTC）
+maz_16k_qd1_r1     iops=   503 avg=  1977 p50= 1976 p90= 2024 p99= 2064 p99.9=  2928 max= 12215
+maz_16k_qd1_r2     iops=   501 avg=  1985 p50= 1976 p90= 2024 p99= 2096 p99.9=  5152 max=  8117
+maz_4k_qd1_r1      iops=   532 avg=  1871 p50= 1864 p90= 1912 p99= 1960 p99.9=  3056 max= 11164
+maz_4k_qd1_r2      iops=   530 avg=  1877 p50= 1864 p90= 1912 p99= 2008 p99.9=  4576 max=  9741
+maz_4k_qd8         iops=  2998 avg=  2660 p50= 2672 p90= 2768 p99= 2864 p99.9=  6048 max= 10230
+saz_16k_qd1_r1     iops=  1003 avg=   985 p50=  980 p90= 1020 p99= 1064 p99.9=  1144 max=  9656
+saz_16k_qd1_r2     iops=   997 avg=   992 p50=  980 p90= 1048 p99= 1096 p99.9=  2672 max= 11203
+saz_4k_qd1_r1      iops=  1133 avg=   876 p50=  860 p90=  932 p99=  948 p99.9=  1080 max=  7414
+saz_4k_qd1_r2      iops=  1125 avg=   880 p50=  860 p90=  932 p99=  956 p99.9=  1704 max=  9224
+saz_4k_qd8         iops=  2998 avg=  2660 p50= 2672 p90= 2736 p99= 3408 p99.9=  6048 max= 11825
+
+## Network Manager Infrastructure Performance (aggregate-latency p50, five-minutes)
+use2-az3 -> use2-az1 n=35 (3h) min/avg/max ms = 0.9985 / 0.999 / 1.0
+use2-az1 -> use2-az3 n=35 (3h) min/avg/max ms = 0.9985 / 0.999 / 1.0
+use2-az3 -> use2-az1 n=11 (1h, 第2轮) min/avg/max ms = 0.999 / 0.9997 / 1.001
