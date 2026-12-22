@@ -1,0 +1,15 @@
+[global]
+ioengine=libaio
+direct=1
+rw=randwrite
+bs=16k
+iodepth=1
+numjobs=1
+size=100G
+runtime=600
+time_based
+percentile_list=50:90:99:99.9:99.99:99.999
+[gp3-10k]
+filename=/dev/nvme5n1
+[gp3a-10k]
+filename=/dev/nvme6n1
