@@ -7,11 +7,11 @@
 > ### ⚠️ 先看这里：按 session 隔离的方案（第七节）及其弊端
 > 本文第一～六节实现的是**一个 Runtime 对应一个 access point**。如果业务需要**一个 session 对应一个 access point**（tag `sessionid=<runtimeSessionId>`），请看文末[第七节](#七按-session-隔离每个-session-一个-access-point容器内自挂载)：
 > - Runtime 原生的 `efsAccessPoint` 配置**做不到**：ARN 是固定值，不支持 `{runtimeSessionId}` 变量（只有 `s3BucketMount.prefix` 支持）。
-> - 可行做法是**容器内自挂载**：容器镜像以 root 运行，每个 session 首次调用时按 tag 找到自己的 access point，执行 `mount -t efs`。已实测成功，并做了 1 万个 session × 1 万个 access point 的规模测试。
+> - 可行做法是**容器内自挂载**：容器镜像以 root 运行，每个 session 首次调用时找到自己的 access point，执行 `mount -t efs`。已实测成功。**按 tag 调 EFS API 查找在规模上会被 EFS 控制面 API 限流**（2,500 个 session 只成功 124～1,713 个）。改为 **DynamoDB 映射表（sid→fsap，IAM `dynamodb:LeadingKeys`=session ID）** 后，2,500 个同时在线的 session 全部成功，查找到可写入 p50 0.71 s，见 7.6。
 > - **主要弊端（已实测）**：
 >   1. **IAM 隔离不完整**。session 级 IAM 键 `aws:AgentCoreRuntimeSourceSid` 只能限制**查询**（`DescribeAccessPoints` 按 `aws:ResourceTag/sessionid`）。`ClientMount/ClientWrite` 只作用在 file-system 资源上，不能按 access point 的 tag 判断。**session B 只要拿到 A 的 fsap-id，就能挂载并读到 A 的数据。**
 >   2. 必须改为**容器镜像 + root 运行 + VPC 模式**，不能再用代码 zip 部署。access point 的创建和清理要由后端自己管理。
->   3. 每个文件系统最多 **10,000 个 access point**（EFS 配额），这也是单个文件系统上 session 数量的上限。容器里没有 systemd，`amazon-efs-mount-watchdog` 起不来，TLS 隧道没有守护进程自动重连。
+>   3. 每个文件系统最多 **10,000 个 access point**（EFS 配额）；同时在线的 session 受 AgentCore Active session workloads 配额限制（us-east-2 默认 2,500，可调）；access point 创建约 1 个/s，必须预先创建。容器里没有 systemd，`amazon-efs-mount-watchdog` 起不来，TLS 隧道没有守护进程自动重连。
 > - **需要 IAM 强制隔离时**：用 `s3BucketMount` 加 `prefix: sessions/{runtimeSessionId}/`，或用 Session storage（Preview）。
 
 ---
@@ -520,21 +520,88 @@ Runtime 刚 READY 后的前两个 session，mount 用了 5.1～5.5 s，之后都
 - 所以隔离只能依赖两点：fsap-id 不可猜，以及 agent 代码只按自己的 sid 去查找。一旦 agent 被提示注入或代码有漏洞，就可能越权挂载别人的 access point。
 - 其他弊端：需要容器镜像（≤2 GB）和 root；VPC 模式；access point 的生命周期要后端自己管（创建、删除、处理孤儿）；每个文件系统最多 10,000 个 access point；容器里起不了 `amazon-efs-mount-watchdog`（无 systemd），TLS 隧道没有自动重连（推测：长 session 有断线风险）。
 
-### 7.6 规模测试：1 万个 session × 1 万个 access point
-相关配额（us-east-2，Service Quotas 查询结果）：
+### 7.6 规模测试：2,500 个 session × 2,500 个 access point
 
-| 配额 | 值 | 来源 |
-|---|---|---|
-| EFS Access points per file system | **10,000** | Service Quotas / [EFS quotas][efs-quotas] |
-| EFS 每个文件系统的连接数 | 25,000 | [EFS quotas][efs-quotas] |
-| AgentCore Active Session Workloads per Account | 2,500（可调） | Service Quotas L-3E5722B2 |
-| AgentCore Rate of new Runtime session creation | 25/s（可调） | Service Quotas L-8EE2AEA2 |
-| AgentCore Runtime data plane APIs | 1,000/s（可调） | Service Quotas |
+#### 配额（us-east-2）
 
-由于同时活跃的 session 上限是 2,500，1 万个 session 采用滚动方式：每个 session 冷启动 → 查 tag → 挂载 → 写 1 MiB → stop，并发 100。
+| 配额 | 值 | 是否可调 | 来源 |
+|---|---|---|---|
+| **AgentCore Active session workloads per account** | **2,500**（us-east-1 / us-west-2 为 5,000） | ✅ Service Quotas | [AgentCore quotas][ac-quotas]。这是 Runtime 账号级配额，V1/V2 共用，**不是 V2 特有的限制** |
+| AgentCore 新 session 创建速率 | 25 TPS | ✅ | [AgentCore quotas][ac-quotas] |
+| AgentCore 数据面 API | 1,000 TPS | ✅ | [AgentCore quotas][ac-quotas] |
+| **EFS Access points per file system** | **10,000** | ❌ | Service Quotas / [EFS quotas][efs-quotas] |
+| EFS 每个文件系统的连接数 | 25,000 | — | [EFS quotas][efs-quotas] |
 
-**结果：测试进行中，完成后补充。**
+同一时刻在线的 session 数受 AgentCore 2,500 的配额限制。本测试让 2,500 个 session **同时在线**：每个 session 挂自己的 access point 并写 1 MiB，之后不停止。
 
+#### 第一版（agent 冷启动时调 EFS API 按 tag 查找 access point）：被 EFS 控制面 API 限流卡住
+
+| 轮次 | 新 session 速率 | 成功 / 2,500 | 失败原因 |
+|---|---|---|---|
+| 1 | 20/s，SDK 默认重试 | **124** | 2,376 个全部是 `DescribeAccessPoints` ThrottlingException |
+| 2 | 10/s，adaptive 重试 15 次 | **1,713** | 787 个是 `DescribeAccessPoints` 重试 15 次后仍限流；成功的 lookup p50 **21.7 s**、p99 128 s（mount p50 仍是 0.7 s） |
+
+单独压测（50 并发，20 s）：`DescribeAccessPoints(AccessPointId)` 成功约 **5.5 次/s**，`tag:GetResources` 约 31 次/s。EFS 控制面 API 有账号级 TPS 限制，"每个 session 冷启动都调一次 EFS API"这种设计在规模上走不通。超出 AgentCore 配额的新 session 会直接返回 `ServiceQuotaExceededException: maxVms limit exceeded for account`。
+
+#### 解决办法：DynamoDB 映射表 + session 级 IAM 键（第二版，推荐）
+
+思路是把查找从 EFS 控制面挪出去。agent 在数据路径上只调用 DynamoDB `GetItem`（按需模式）和 NFS mount，不再调用 EFS API。
+
+1. **后端**在创建 access point 时（这一步本来就受 EFS `CreateAccessPoint` 限制，实测约 1 个/s，应**预先或异步创建**），同时写一条映射：`sid → {ap, fs}`，表名 `agentcore-session-ap-map`，分区键为 `sid`。
+2. **agent** 首次调用时 `GetItem(sid=<自己的 runtimeSessionId>)` 拿到 fsap-id，然后 `mount -t efs -o tls,iam,accesspoint=<fsap>`。
+3. **IAM**：执行角色只允许读分区键等于**自己 session ID** 的那一项（`dynamodb:LeadingKeys` + `${aws:AgentCoreRuntimeSourceSid}`）。所以 session A 查不到 B 的 fsap-id。
+
+```json
+{"Sid":"ReadOnlyOwnSessionMapping","Effect":"Allow","Action":"dynamodb:GetItem",
+ "Resource":"arn:aws:dynamodb:<region>:<acct>:table/agentcore-session-ap-map",
+ "Condition":{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["${aws:AgentCoreRuntimeSourceSid}"]}}}
+```
+
+这样执行角色**不再需要** `elasticfilesystem:DescribeAccessPoints` 和 `tag:GetResources`。agent 代码见 [`per-session/agent.py`](./per-session/agent.py)（环境变量 `LOOKUP=ddb`、`MAP_TABLE=...`），建表、写映射、加策略的脚本见 [`per-session/ddb_setup.py`](./per-session/ddb_setup.py)，规模测试见 [`per-session/scale_test.py`](./per-session/scale_test.py)。
+
+```bash
+# 后端：建 AP 的同时写映射（示例）
+aws dynamodb create-table --table-name agentcore-session-ap-map \
+  --attribute-definitions AttributeName=sid,AttributeType=S --key-schema AttributeName=sid,KeyType=HASH \
+  --billing-mode PAY_PER_REQUEST
+AP=$(aws efs create-access-point --file-system-id $FS_ID --posix-user Uid=1000,Gid=1000 \
+  --root-directory "Path=/sessions/$SID,CreationInfo={OwnerUid=1000,OwnerGid=1000,Permissions=750}" \
+  --tags Key=sessionid,Value=$SID --query AccessPointId --output text)
+aws dynamodb put-item --table-name agentcore-session-ap-map \
+  --item "{\"sid\":{\"S\":\"$SID\"},\"ap\":{\"S\":\"$AP\"},\"fs\":{\"S\":\"$FS_ID\"}}"
+# Runtime 环境变量加 LOOKUP=ddb, MAP_TABLE=agentcore-session-ap-map
+```
+
+**第二版实测结果（2026-12-29，新 session 速率 20/s，并发 100）**
+
+| 阶段 | 结果 |
+|---|---|
+| 2,500 个 session 首次调用（GetItem → mount → 写 1 MiB） | ✅ **2,500 / 2,500 成功，0 失败，0 限流**，耗时 132 s（约 19 个 session/s，接近设定的 20/s） |
+| 2,500 个同时在线，各再调用一次 | ✅ 2,500 个挂载都还在；warm p50 0.39 s，最大 0.68 s |
+| 在线已满时再开 30 个新 session | ❌ 全部 `ServiceQuotaExceededException: maxVms limit exceeded`，说明 2,500 的配额确实生效 |
+| session A 读 B 的映射项 | ❌ `AccessDeniedException`（`dynamodb:LeadingKeys` 生效） |
+| 2,500 个全部 stop，再用原 sid 全部恢复 | ✅ **2,500 / 2,500 数据都在**（重新 GetItem、重新 mount、看到原文件），调用 p50 2.4 s |
+
+耗时（agent 内部计时，2,500 个样本）：
+
+| 环节 | p50 | p90 | p99 | max |
+|---|---|---|---|---|
+| DynamoDB GetItem 查映射 | **0.051 s** | 0.058 s | 0.103 s | 0.27 s |
+| `mount -t efs`（TLS+IAM） | **0.645 s** | 1.035 s | 5.38 s | 5.82 s |
+| **查找 → 可写入** | **0.712 s** | 1.104 s | 5.55 s | 6.04 s |
+| 整次冷调用（客户端视角） | 2.50 s | 2.90 s | 9.31 s | 9.90 s |
+
+对比第一版：查找从 p50 21.7 s 降到 0.05 s，成功率从 5%～68% 升到 100%。
+
+#### 仍然存在的弊端
+- **挂载层的 IAM 缺口没变**：`ClientMount` 仍然不能按 access point 的 tag 或 ID 限制到某个 session。agent 一旦通过其他途径拿到别人的 fsap-id（例如被提示注入），仍然可以挂载。DynamoDB 这一层只是把"正常途径能拿到的 fsap-id"限制成了自己的那个。
+- access point 的创建受 EFS API 限制（约 1 个/s），1 万个要约 2.8 小时。必须预先或异步创建，不能放在 session 启动的关键路径上。
+- 每个文件系统最多 10,000 个 access point，超过就要拆成多个文件系统，映射表里记录 `fs`。
+- 需要容器镜像 + root + VPC。容器里没有 systemd，`amazon-efs-mount-watchdog` 起不来。
+
+---
+
+## 文件
 
 | 文件 | 说明 |
 |---|---|
@@ -542,7 +609,7 @@ Runtime 刚 READY 后的前两个 session，mount 用了 5.1～5.5 s，之后都
 | [`run.py`](./run.py) | 步骤 1～5 一键脚本（`VPC_ID`、`SUBNET_IDS`、`CODE_BUCKET` 环境变量），状态保存在 state.json，可以按步骤重跑：`python3 run.py step4` |
 | [`neg2.py`](./neg2.py) | 反向测试用例 B（宽泛权限角色挂 AP1） |
 | [`probe.py`](./probe.py) | 挂载耗时对照测试 |
-| [`per-session/`](./per-session/) | 第七节：每个 session 一个 access point（Dockerfile、agent.py、run.py） |
+| [`per-session/`](./per-session/) | 第七节：每个 session 一个 access point（Dockerfile、agent.py、run.py、ddb_setup.py、scale_test.py） |
 
 ## 引用的 AgentCore 文档
 
@@ -557,6 +624,7 @@ Runtime 刚 READY 后的前两个 session，mount 用了 5.1～5.5 s，之后都
 [sessions]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-sessions.html
 [sessions-keys]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-sessions.html#runtime-session-isolation
 [efs-authz]: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonelasticfilesystem.html
+[ac-quotas]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/bedrock-agentcore-limits.html
 [efs-quotas]: https://docs.aws.amazon.com/efs/latest/ug/limits.html
 [fs]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-filesystem-configurations.html
 [fs-byo]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-filesystem-configurations.html#_bring_your_own_file_systems
