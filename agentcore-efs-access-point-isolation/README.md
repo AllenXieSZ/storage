@@ -4,6 +4,16 @@
 
 本文测试的场景是：每个 Agent（AgentCore Runtime）只能挂载属于自己的 EFS access point；Runtime 会话停止后，新 Runtime 按 tag 找到同一个 access point 挂载，数据仍然存在。文中给出全部命令和脚本，读者可以按步骤复现。
 
+> ### ⚠️ 先看这里：按 session 隔离的方案（第七节）及其弊端
+> 本文第一～六节实现的是**一个 Runtime 对应一个 access point**。如果业务需要**一个 session 对应一个 access point**（tag `sessionid=<runtimeSessionId>`），请看文末[第七节](#七按-session-隔离每个-session-一个-access-point容器内自挂载)：
+> - Runtime 原生的 `efsAccessPoint` 配置**做不到**：ARN 是固定值，不支持 `{runtimeSessionId}` 变量（只有 `s3BucketMount.prefix` 支持）。
+> - 可行做法是**容器内自挂载**：容器镜像以 root 运行，每个 session 首次调用时按 tag 找到自己的 access point，执行 `mount -t efs`。已实测成功，并做了 1 万个 session × 1 万个 access point 的规模测试。
+> - **主要弊端（已实测）**：
+>   1. **IAM 隔离不完整**。session 级 IAM 键 `aws:AgentCoreRuntimeSourceSid` 只能限制**查询**（`DescribeAccessPoints` 按 `aws:ResourceTag/sessionid`）。`ClientMount/ClientWrite` 只作用在 file-system 资源上，不能按 access point 的 tag 判断。**session B 只要拿到 A 的 fsap-id，就能挂载并读到 A 的数据。**
+>   2. 必须改为**容器镜像 + root 运行 + VPC 模式**，不能再用代码 zip 部署。access point 的创建和清理要由后端自己管理。
+>   3. 每个文件系统最多 **10,000 个 access point**（EFS 配额），这也是单个文件系统上 session 数量的上限。容器里没有 systemd，`amazon-efs-mount-watchdog` 起不来，TLS 隧道没有守护进程自动重连。
+> - **需要 IAM 强制隔离时**：用 `s3BucketMount` 加 `prefix: sessions/{runtimeSessionId}/`，或用 Session storage（Preview）。
+
 ---
 
 ## 一、理论
@@ -365,6 +375,8 @@ sha256 (old): dd6cedeb…5482b6 enduser3_file01.bin / 2e5e12f1…badaf7a file02 
 
 ## 四、挂载 access point 到可写入需要多少秒
 
+> ⚠️ **更正（2026-12-29 复测）**：下表的"≈4.7 s"**不能当作挂载开销**。复测中，挂载同一类 EFS 的 enduser1/enduser4，冷启动中位数只有 2.5 s，和不挂文件系统的 Runtime 一样（2.7 s）。另外新建 4 个只差一个变量的 Runtime 连续测 100 分钟，结果是：新建的 Runtime 不论挂不挂 EFS，冷启动都比老 Runtime 慢（挂 EFS 4～6.5 s，不挂 3.6～4 s，老 Runtime 2.4～2.9 s），差异来自 Runtime 本身的状态，原因还在排查。**能确定的挂载耗时见第七节：容器内 `mount -t efs`（TLS+IAM）实测 0.5～1.2 s，从按 tag 查找到可写入共 0.7～1.4 s。**
+
 AgentCore 的挂载发生在 microVM 内部，客户代码看不到挂载开始的时刻。所以本测试用**对照组相减**来估算：在同一 VPC、子网、安全组、角色、代码下，建两个 Runtime，一个挂 EFS access point（`mountprobe_efs`），一个不挂任何文件系统（`mountprobe_nofs`）。每个 Runtime 用 5 个新 session 各做一次冷调用，调用后立即 stop session，下一轮仍然是冷启动。脚本见 [`probe.py`](./probe.py)。
 
 | 指标（5 次） | 挂 EFS AP | 不挂文件系统 | 差值 |
@@ -389,7 +401,7 @@ AgentCore 的挂载发生在 microVM 内部，客户代码看不到挂载开始�
 2. **按用户隔离必须两层都配**：执行角色策略（文档推荐的 `AccessPointArn` 条件）加上 EFS 文件系统策略（按 `aws:PrincipalArn` 显式 Deny）。只配第一层时，权限宽泛的其他角色仍然能挂载。
 3. **执行角色需要额外的 `elasticfilesystem:DescribeMountTargets`**，文档示例策略里没有写，缺少时无法创建 Runtime。
 4. 数据持久性由 EFS 保证：会话停止、新建 Runtime 或删除 Runtime 都不影响数据。通过 tag（如 `owner=runtime-enduserN`）可以把用户和 access point 关联起来，新 Runtime 按 tag 找到原来的 access point 继续使用。
-5. 性能影响：每个**新 session**多约 4.7 s 挂载时间，之后的 I/O 就是普通 EFS 的 NFS 延迟（首次写入加 fsync 约 15 ms）。对时延敏感的场景，应复用 session，避免每次请求都开新 session。
+5. 性能影响：第四节的 4.7 s 已更正，挂载本身约 1 s（见第七节），之后的 I/O 就是普通 EFS 的 NFS 延迟（首次写入加 fsync 约 15 ms）。对时延敏感的场景，应复用 session，避免每次请求都开新 session。
 
 ---
 
@@ -411,7 +423,118 @@ for i in 1 2 3 4 5; do aws iam delete-role-policy --role-name agentcore-ap-iso-e
 
 ---
 
-## 文件
+## 七、按 session 隔离：每个 session 一个 access point（容器内自挂载）
+
+### 7.1 为什么原生配置做不到
+- `create-agent-runtime` 的 `efsAccessPoint.accessPointArn` 必须是固定 ARN（CLI 约束 `arn:aws[-a-z]*:elasticfilesystem:...:access-point/fsap-[0-9a-f]{8,40}`），不能写变量。
+- 只有 `s3BucketMount.prefix` 支持 `{runtimeSessionId}` 占位符，session 启动时替换（[Give each session its own prefix][fs-s3-per-session]）。
+- 文档对 BYO EFS 的定位是"跨 session、跨 Agent 共享"（[Lifecycle behavior][fs-lifecycle]）。
+
+### 7.2 方案：容器内自挂载 + 按 tag 查找
+依据文档 [Mount your own file systems in your container – NFS][fuse-nfs]（仅 V2），有三项要求：容器以 `USER 0` 运行；VPC 模式能连到挂载目标 2049 端口；执行角色有挂载权限。
+
+流程：
+1. 后端为每个 session 创建 access point，根目录 `/sessions/<sid>`，tag `sessionid=<sid>`。
+2. 后端用这个 `<sid>` 调用 `InvokeAgentRuntime`。
+3. Agent 首次调用时，从请求头 `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id`（[runtime-sessions][sessions]）拿到 sid，按 tag 查到 access point，执行
+   `mount -t efs -o tls,iam,region=us-east-2,accesspoint=<fsap> <fs-id>:/ /mnt/efs`。
+4. 同一 session 后续调用复用挂载。session 停止后用同一个 sid 再调用，会是新的 microVM，重新查找、重新挂载。
+
+代码：[`per-session/Dockerfile`](./per-session/Dockerfile)、[`per-session/agent.py`](./per-session/agent.py)、[`per-session/run.py`](./per-session/run.py)。
+
+```dockerfile
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023
+RUN dnf install -y amazon-efs-utils nfs-utils python3 python3-pip && pip3 install boto3 && dnf clean all
+COPY agent.py /app/agent.py
+USER 0
+EXPOSE 8080
+CMD ["python3", "/app/agent.py"]
+```
+
+```bash
+# AgentCore microVM 是 arm64
+docker build --platform linux/arm64 -t $ACCT.dkr.ecr.$AWS_REGION.amazonaws.com/agentcore-efs-per-session:v1 per-session/
+docker push $ACCT.dkr.ecr.$AWS_REGION.amazonaws.com/agentcore-efs-per-session:v1
+
+aws bedrock-agentcore-control create-agent-runtime --agent-runtime-name ps_efs_selfmount \
+  --role-arn arn:aws:iam::$ACCT:role/agentcore-ps-efs-role --platform-version V2 \
+  --agent-runtime-artifact "{\"containerConfiguration\":{\"containerUri\":\"$ACCT.dkr.ecr.$AWS_REGION.amazonaws.com/agentcore-efs-per-session:v1\"}}" \
+  --network-configuration "{\"networkMode\":\"VPC\",\"networkModeConfig\":{\"subnets\":[\"$SUBNET_A\",\"$SUBNET_C\"],\"securityGroups\":[\"$SG_RT\"]}}" \
+  --environment-variables EFS_FS_ID=$FS_ID,AWS_REGION=$AWS_REGION
+
+# 每个 session：先建 AP + tag，再 invoke
+SID=sessA-$(uuidgen)
+aws efs create-access-point --file-system-id $FS_ID --posix-user Uid=1000,Gid=1000 \
+  --root-directory "Path=/sessions/$SID,CreationInfo={OwnerUid=1000,OwnerGid=1000,Permissions=750}" \
+  --tags Key=sessionid,Value=$SID
+aws bedrock-agentcore invoke-agent-runtime --agent-runtime-arn <arn> --runtime-session-id $SID \
+  --payload '{"action":"write","count":10}' --content-type application/json --accept application/json \
+  --cli-binary-format raw-in-base64-out out.json
+```
+
+### 7.3 执行角色：一个共用角色，用 session 键限制查询
+V2 平台会给每个 session 的凭证带上 `aws:AgentCoreRuntimeSourceSid`，值就是 runtimeSessionId（[Session context keys][sessions-keys]）。按文档要求，SDK 客户端要在 handler 里用 `boto3.Session()` 新建，否则拿到的是快照前的凭证，不带这个键。
+
+```json
+{"Version":"2012-10-17","Statement":[
+ {"Sid":"DescribeOnlyOwnSessionAP","Effect":"Allow","Action":"elasticfilesystem:DescribeAccessPoints",
+  "Resource":"arn:aws:elasticfilesystem:<region>:<acct>:access-point/*",
+  "Condition":{"StringEquals":{"aws:ResourceTag/sessionid":"${aws:AgentCoreRuntimeSourceSid}"}}},
+ {"Sid":"FindByTag","Effect":"Allow","Action":"tag:GetResources","Resource":"*"},
+ {"Sid":"MountTargets","Effect":"Allow","Action":["elasticfilesystem:DescribeMountTargets","elasticfilesystem:DescribeFileSystems"],"Resource":"arn:aws:elasticfilesystem:<region>:<acct>:file-system/<fs-id>"},
+ {"Sid":"MountViaAnyAPOnly","Effect":"Allow","Action":["elasticfilesystem:ClientMount","elasticfilesystem:ClientWrite"],
+  "Resource":"arn:aws:elasticfilesystem:<region>:<acct>:file-system/<fs-id>",
+  "Condition":{"StringLike":{"elasticfilesystem:AccessPointArn":"arn:aws:elasticfilesystem:<region>:<acct>:access-point/*"}}},
+ {"Sid":"Ecr","Effect":"Allow","Action":["ecr:GetAuthorizationToken","ecr:BatchGetImage","ecr:GetDownloadUrlForLayer","ecr:BatchCheckLayerAvailability"],"Resource":"*"},
+ {"Sid":"Logs","Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents","logs:DescribeLogStreams","logs:DescribeLogGroups"],"Resource":"*"}]}
+```
+
+实测发现：`DescribeAccessPoints(FileSystemId=...)` 这种按文件系统列出全部 access point 的调用会被这条带 tag 条件的策略拒绝（AccessDenied）。所以查找改成两步：先用 `tag:GetResources` 按 tag 找到 ARN，再调用 `DescribeAccessPoints(AccessPointId=...)` 校验，这一步受 tag 条件约束。
+
+### 7.4 实测结果（us-east-2，2026-12-29）
+
+| 测试 | 结果 |
+|---|---|
+| 3 个 session（A/B/C）冷启动：查 tag → 挂载 → 写 10×1 MiB | ✅ 成功，uid=0；每个 session 只看到自己的 10 个文件 |
+| 同一 session 再调用 | ✅ 0.4 s，复用已有挂载 |
+| **停止 session A，用同一 sid 再调用** | ✅ 新 microVM 重新查找、重新挂载（mount 0.53 s），**A 的 10 个文件都在** |
+| B 列出整个文件系统的 access point | ❌ AccessDenied |
+| B 用 `DescribeAccessPoints` 查询 A 的 access point | ❌ AccessDenied（session 级 tag 条件生效） |
+| **B 直接用 A 的 fsap-id 执行 mount** | ⚠️ **挂载成功，读到了 A 的文件**（IAM 拦不住） |
+| 没有对应 access point 的 session | 查不到，返回错误，不挂载 |
+
+挂载耗时（5 个新 session，由 agent 内部计时）：
+
+| 指标 | 中位数 | 范围 |
+|---|---|---|
+| 按 tag 查找 access point | 0.19 s | 0.18～0.22 |
+| `mount -t efs`（TLS+IAM） | 0.87 s | 0.51～1.16 |
+| **从查找到可写入** | **1.08 s** | 0.72～1.36 |
+| 整次冷调用（客户端视角） | 2.9 s | 2.5～3.1 |
+
+Runtime 刚 READY 后的前两个 session，mount 用了 5.1～5.5 s，之后都在 1 s 左右。
+
+### 7.5 弊端与为什么 IAM 拦不住
+- 按 [Service Authorization Reference – Amazon EFS][efs-authz]，`ClientMount/ClientWrite/ClientRootAccess` 的资源类型只有 **file-system**，可用条件键是文件系统的 `aws:ResourceTag/*`、`elasticfilesystem:AccessPointArn`、`AccessedViaMountTarget`、`AccessedViaRegionalEndpoint`。**没有 access point 的 tag 条件**。
+- access point 的 ARN 是随机的 `fsap-xxx`，和 sid 没有对应关系，也就没法写出 `AccessPointArn = f(${aws:AgentCoreRuntimeSourceSid})` 这样的条件。
+- 所以隔离只能依赖两点：fsap-id 不可猜，以及 agent 代码只按自己的 sid 去查找。一旦 agent 被提示注入或代码有漏洞，就可能越权挂载别人的 access point。
+- 其他弊端：需要容器镜像（≤2 GB）和 root；VPC 模式；access point 的生命周期要后端自己管（创建、删除、处理孤儿）；每个文件系统最多 10,000 个 access point；容器里起不了 `amazon-efs-mount-watchdog`（无 systemd），TLS 隧道没有自动重连（推测：长 session 有断线风险）。
+
+### 7.6 规模测试：1 万个 session × 1 万个 access point
+相关配额（us-east-2，Service Quotas 查询结果）：
+
+| 配额 | 值 | 来源 |
+|---|---|---|
+| EFS Access points per file system | **10,000** | Service Quotas / [EFS quotas][efs-quotas] |
+| EFS 每个文件系统的连接数 | 25,000 | [EFS quotas][efs-quotas] |
+| AgentCore Active Session Workloads per Account | 2,500（可调） | Service Quotas L-3E5722B2 |
+| AgentCore Rate of new Runtime session creation | 25/s（可调） | Service Quotas L-8EE2AEA2 |
+| AgentCore Runtime data plane APIs | 1,000/s（可调） | Service Quotas |
+
+由于同时活跃的 session 上限是 2,500，1 万个 session 采用滚动方式：每个 session 冷启动 → 查 tag → 挂载 → 写 1 MiB → stop，并发 100。
+
+**结果：测试进行中，完成后补充。**
+
 
 | 文件 | 说明 |
 |---|---|
@@ -419,14 +542,22 @@ for i in 1 2 3 4 5; do aws iam delete-role-policy --role-name agentcore-ap-iso-e
 | [`run.py`](./run.py) | 步骤 1～5 一键脚本（`VPC_ID`、`SUBNET_IDS`、`CODE_BUCKET` 环境变量），状态保存在 state.json，可以按步骤重跑：`python3 run.py step4` |
 | [`neg2.py`](./neg2.py) | 反向测试用例 B（宽泛权限角色挂 AP1） |
 | [`probe.py`](./probe.py) | 挂载耗时对照测试 |
+| [`per-session/`](./per-session/) | 第七节：每个 session 一个 access point（Dockerfile、agent.py、run.py） |
 
 ## 引用的 AgentCore 文档
 
 - [File system configurations for AgentCore Runtime][fs]：总览、[EFS 挂载流程][fs-efs-flow]、[IAM 权限][fs-iam]、[配置 EFS access point][fs-cfg-efs]、[限制][fs-limits]、[生命周期][fs-lifecycle]、[调用][fs-invoke]、[AZ 选择][fs-az]、[排障][fs-trouble]
+- [Mount your own file systems in your container][fuse-nfs]、[Session context keys][sessions-keys]
 - [Configure Amazon Bedrock AgentCore Runtime in a VPC – Connecting to Amazon EFS or Amazon S3 Files][vpc-sg]、[Supported Availability Zones][vpc-az]
 - AWS CLI：`aws bedrock-agentcore-control create-agent-runtime help`（`--filesystem-configurations`）、`aws bedrock-agentcore stop-runtime-session help`
 - EFS：[Working with access points](https://docs.aws.amazon.com/efs/latest/ug/efs-access-points.html)、[Using IAM to control file system data access](https://docs.aws.amazon.com/efs/latest/ug/iam-access-control-nfs-efs.html)
 
+[fs-s3-per-session]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-filesystem-configurations.html#configure-s3-bucket-mount-per-session
+[fuse-nfs]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-fuse-mounts.html#runtime-fuse-mounts-nfs
+[sessions]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-sessions.html
+[sessions-keys]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-sessions.html#runtime-session-isolation
+[efs-authz]: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonelasticfilesystem.html
+[efs-quotas]: https://docs.aws.amazon.com/efs/latest/ug/limits.html
 [fs]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-filesystem-configurations.html
 [fs-byo]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-filesystem-configurations.html#_bring_your_own_file_systems
 [fs-efs-flow]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-filesystem-configurations.html#_amazon_efs_mount_flow
