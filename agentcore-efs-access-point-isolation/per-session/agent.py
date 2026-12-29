@@ -1,14 +1,25 @@
 # Per-session EFS access point: the agent mounts the AP tagged sessionid=<own runtimeSessionId> itself (runs as root).
 import http.server, json, os, subprocess, time, socket, traceback
 import boto3
+from botocore.config import Config
+CFG = Config(retries={"max_attempts": 15, "mode": "adaptive"})
 FS_ID = os.environ["EFS_FS_ID"]; REGION = os.environ.get("AWS_REGION", "us-east-2"); MNT = "/mnt/efs"
 STATE = {}
 def sh(cmd, t=60):
     p = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=t)
     return p.returncode, (p.stdout + p.stderr).strip()
 def find_ap(sess, sid, r):
-    efs = sess.client("efs")
-    try:   # path 1: list all APs of the FS, filter by tag
+    if os.environ.get("LOOKUP") == "ddb":   # mapping table, IAM-scoped by dynamodb:LeadingKeys = ${aws:AgentCoreRuntimeSourceSid}
+        it = sess.client("dynamodb", config=CFG).get_item(TableName=os.environ["MAP_TABLE"], Key={"sid": {"S": sid}}, ConsistentRead=True).get("Item")
+        r["lookup_method"] = "DynamoDB GetItem(sid)"
+        return it["ap"]["S"] if it else None
+    return find_ap_tag(sess, sid, r)
+def find_ap_tag(sess, sid, r):
+    efs = sess.client("efs", config=CFG)
+    if os.environ.get("LOOKUP","tag")=="tag": raise_skip = True
+    else: raise_skip = False
+    try:
+        if raise_skip: raise RuntimeError("skip list-by-fs")   # path 1: list all APs of the FS, filter by tag
         for page in efs.get_paginator("describe_access_points").paginate(FileSystemId=FS_ID):
             for ap in page["AccessPoints"]:
                 if {"Key": "sessionid", "Value": sid} in ap.get("Tags", []): r["lookup_method"] = "DescribeAccessPoints(FileSystemId)"; return ap["AccessPointId"]
@@ -16,7 +27,7 @@ def find_ap(sess, sid, r):
     except Exception as e:
         r["list_by_fs_error"] = str(e)[:300]
     # path 2: tagging API -> then DescribeAccessPoints(AccessPointId) which IAM scopes by aws:ResourceTag/sessionid
-    res = sess.client("resourcegroupstaggingapi").get_resources(TagFilters=[{"Key": "sessionid", "Values": [sid]}],
+    res = sess.client("resourcegroupstaggingapi", config=CFG).get_resources(TagFilters=[{"Key": "sessionid", "Values": [sid]}],
                                                               ResourceTypeFilters=["elasticfilesystem:access-point"])["ResourceTagMappingList"]
     if not res: return None
     ap_id = res[0]["ResourceARN"].split("/")[-1]
@@ -46,13 +57,19 @@ class H(http.server.BaseHTTPRequestHandler):
         r = {"sid": sid, "action": body.get("action"), "uid": os.getuid(), "host": socket.gethostname()}
         try:
             # boto3 session created inside handler so creds carry aws:AgentCoreRuntimeSourceSid (doc: Session context keys)
-            sess = boto3.Session(region_name=REGION); efs = sess.client("efs")
+            sess = boto3.Session(region_name=REGION); efs = sess.client("efs", config=CFG)
             r["caller"] = sess.client("sts").get_caller_identity()["Arn"]; r["creds_file"] = STATE.get("creds_file", False)
             act = body.get("action", "info")
             if act == "describe_all":   # can this session see other sessions' APs?
                 try:
                     r["visible"] = [a["AccessPointId"] for a in efs.describe_access_points(FileSystemId=FS_ID)["AccessPoints"]]
                 except Exception as e: r["visible_error"] = str(e)[:300]
+            if act == "ddb_other":   # negative: read another session's mapping item
+                try:
+                    it = sess.client("dynamodb", config=CFG).get_item(TableName=os.environ["MAP_TABLE"], Key={"sid": {"S": body["other_sid"]}}).get("Item")
+                    r["ddb_other"] = "ALLOWED: " + json.dumps(it)[:120]
+                except Exception as e: r["ddb_other"] = "DENIED: " + str(e)[:200]
+                self._send(200, r); return
             if act == "describe_other":
                 try: efs.describe_access_points(AccessPointId=body["ap_id"]); r["describe_other"] = "ALLOWED"
                 except Exception as e: r["describe_other"] = "DENIED: " + str(e)[:200]
