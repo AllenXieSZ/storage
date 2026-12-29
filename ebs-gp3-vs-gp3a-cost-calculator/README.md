@@ -2,7 +2,7 @@
 
 单文件静态网页（`index.html`），用滑动条调整 **容量 / IOPS / 吞吐 / 实际使用率**，实时对比 gp3 与 gp3a（General Purpose Adaptive）的月成本、年成本和差价百分比，并画出"节省 vs 使用量"曲线，标出分界点。
 
-- 在线版：https://d2ukyaukunu0lv.cloudfront.net/ebs-gp3a-calc/index.html
+- 在线版（GitHub 直接渲染）：https://htmlpreview.github.io/?https://github.com/AllenXieSZ/storage/blob/main/ebs-gp3-vs-gp3a-cost-calculator/index.html
 - 本地使用：直接用浏览器打开 `index.html`，无需任何依赖
 
 ## 单价（US East N. Virginia / Ohio 按需价，AWS Price List API，2026-12-29）
@@ -29,13 +29,6 @@
 - 价格表用 GB 计价，User Guide 用 GiB，本页面按 1:1 处理。AWS 实际按哪个单位计费未逐项核实。
 - 按整月 730 小时计算，不含快照和数据传输费用。其他 Region 单价可能不同。
 - gp3a 的 IOPS 与容量比例限制文档未写明，页面只校验了 gp3 的 500 IOPS/GiB 和 0.25 MiB/s per IOPS。
-
-## 部署方式（安全合规）
-
-- S3 私有桶 + CloudFront OAC：Block Public Access 全开，直接访问 S3 返回 403。
-- 只允许 HTTPS（HTTP 自动 301 跳转），只允许 GET/HEAD。
-- 挂 AWS 托管的 `SecurityHeadersPolicy`，响应带 HSTS、X-Content-Type-Options、X-Frame-Options、Referrer-Policy。
-- 页面不加载任何外部 JS / CSS / 字体，不收集任何数据；DOM 更新用 `textContent`，不用 `innerHTML`。
 
 ## 来源
 
