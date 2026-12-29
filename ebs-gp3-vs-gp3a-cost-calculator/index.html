@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EBS gp3 vs gp3a 成本计算器</title>
+<style>
+:root{--blue:#0067C5;--orange:#F58220;--green:#2E9E5B;--red:#D64545;--dark:#1A2B4A;--bg:#F2F6FB;--gray:#5A6B82}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--dark)}
+header{background:var(--dark);color:#fff;padding:18px 28px;border-bottom:4px solid var(--orange)}
+header h1{margin:0;font-size:24px}
+header p{margin:6px 0 0;color:#B8C4D6;font-size:13px}
+main{max-width:1240px;margin:0 auto;padding:20px}
+.top{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+@media(max-width:900px){.top{grid-template-columns:1fr}}
+.card{background:#fff;border-radius:12px;padding:20px 22px;box-shadow:0 1px 4px rgba(26,43,74,.08)}
+.card h2{margin:0 0 14px;font-size:18px;color:var(--blue)}
+.sl{margin-bottom:20px}
+.sl .row{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
+.sl label{font-weight:600}
+.sl .val{font-size:20px;font-weight:700;color:var(--blue)}
+.sl .val input{width:110px;font-size:18px;font-weight:700;color:var(--blue);border:1px solid #CCD6E4;border-radius:6px;padding:2px 6px;text-align:right}
+.sl .hint{font-size:12px;color:var(--gray);margin-top:4px}
+input[type=range]{width:100%;accent-color:var(--blue)}
+.warn{background:#FFF4E5;border-left:4px solid var(--orange);padding:8px 12px;font-size:13px;margin-top:6px;border-radius:4px}
+.warn:empty{display:none}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:8px 10px;text-align:right;border-bottom:1px solid #E6ECF4}
+th:first-child,td:first-child{text-align:left}
+thead th{background:var(--blue);color:#fff;font-weight:600}
+tbody tr:nth-child(even){background:#F7FAFD}
+tr.total td{font-weight:700;font-size:16px;border-top:2px solid var(--dark)}
+.verdict{margin-top:16px;padding:14px 16px;border-radius:10px;font-size:16px;font-weight:600}
+.verdict.save{background:#E8F6EE;color:var(--green)}
+.verdict.lose{background:#FDECEC;color:var(--red)}
+.verdict.even{background:#EEF2F7;color:var(--gray)}
+.big{font-size:30px;font-weight:800}
+.sub{font-size:13px;color:var(--gray);font-weight:400;margin-top:4px}
+.chart{margin-top:16px}
+.chart svg{width:100%;height:220px}
+.bottom{margin-top:20px}
+.bottom ol{padding-left:22px;line-height:1.75}
+.bottom li{margin-bottom:8px}
+.k{color:var(--orange);font-weight:700}
+.tag{display:inline-block;font-size:11px;padding:1px 6px;border-radius:4px;background:#E6F0FA;color:var(--blue);margin-left:4px}
+.tag.guess{background:#FFF4E5;color:#B05A00}
+.src{font-size:12px;color:var(--gray);line-height:1.7}
+.src a{color:var(--blue)}
+</style>
+</head>
+<body>
+<header>
+<h1>EBS gp3 vs gp3a 月成本对比计算器</h1>
+<p>单价：US East (N. Virginia) / US East (Ohio) 按需价，来自 AWS Price List API（2026-12-29 拉取）· 规则来自 Amazon EBS User Guide</p>
+</header>
+<main>
+<div class="top">
+  <!-- 左：滑动条 -->
+  <section class="card">
+    <h2>① 卷配置</h2>
+    <div class="sl">
+      <div class="row"><label>卷容量（预置大小）</label><span class="val"><input id="nS" type="number" min="1" max="65536"> GiB</span></div>
+      <input id="S" type="range" min="1" max="16384" step="1" value="1000">
+      <div class="hint">gp3 按这个容量收费；gp3a 只按下面"实际使用量"收费。拖动到 16 TiB，更大可直接输入数字（上限 64 TiB）</div>
+    </div>
+    <div class="sl">
+      <div class="row"><label>预置 IOPS</label><span class="val"><input id="nI" type="number" min="1000" max="80000"> IOPS</span></div>
+      <input id="I" type="range" min="1000" max="80000" step="100" value="3000">
+      <div class="hint">gp3 自带 3,000 免费；gp3a 无免费额度，最低 1,000</div>
+    </div>
+    <div class="sl">
+      <div class="row"><label>预置吞吐</label><span class="val"><input id="nT" type="number" min="125" max="2000"> MiB/s</span></div>
+      <input id="T" type="range" min="125" max="2000" step="5" value="125">
+      <div class="hint">gp3 自带 125 MiB/s 免费；gp3a 无免费额度，最低 125</div>
+    </div>
+    <div class="sl">
+      <div class="row"><label>实际使用率 <span class="tag">gp3a 计费关键</span></label><span class="val"><input id="nU" type="number" min="0" max="100"> %</span></div>
+      <input id="U" type="range" min="0" max="100" step="1" value="100">
+      <div class="hint">实际使用量 = 容量 × 使用率 = <b id="usedTxt"></b>。默认 100% = 卷写满，即纯比较单价</div>
+    </div>
+    <div class="warn" id="warn"></div>
+  </section>
+
+  <!-- 右：价格对比 -->
+  <section class="card">
+    <h2>② 月成本对比（USD / 月）</h2>
+    <table>
+      <thead><tr><th>计费项</th><th>gp3</th><th>gp3a</th></tr></thead>
+      <tbody id="tb"></tbody>
+    </table>
+    <div id="verdict" class="verdict"></div>
+    <div class="chart">
+      <div style="font-size:13px;font-weight:600;color:var(--gray)">在当前 IOPS / 吞吐下，gp3a 相对 gp3 的每月节省 vs 实际使用量（假设卷写满，使用率 100%）</div>
+      <svg id="chart" viewBox="0 0 560 220" preserveAspectRatio="none"></svg>
+    </div>
+  </section>
+</div>
+
+<section class="card bottom">
+  <h2>③ 重要结论（分界点在哪里）</h2>
+  <ol>
+    <li><b>gp3a 每月固定"多付"10～20 美元的性能费，用来换存储省钱。</b>gp3 的单价里含 3,000 IOPS + 125 MiB/s 的免费基线。gp3a 没有基线，要按预置值从 0 开始收费，而且最低要买 1,000 IOPS / 125 MiB/s。
+      <ul>
+        <li>只要 IOPS ≥ 3,000、吞吐 ≥ 125，两者多出来的部分单价相同（$0.005/IOPS、$0.04/MiB/s），所以 gp3a 每月<span class="k">固定多出 3,000×0.005 + 125×0.04 = $20</span>，和 IOPS 开多大没关系。</li>
+        <li>gp3a 只开最低的 1,000 IOPS 时，多出来的部分降到 <span class="k">$10</span>。</li>
+      </ul>
+      <span class="tag">由价格推导</span></li>
+    <li><b>gp3a 省钱只靠两件事：</b>
+      <ul>
+        <li>(a) 只按<b>实际使用量</b>收费，没用的空间不收钱；</li>
+        <li>(b) 同一个卷里，超过 500 GB 的部分单价从 $0.08 降到 <span class="k">$0.06</span>/GB-月，便宜 25%。</li>
+      </ul>
+      <span class="tag">User Guide + Pricing</span></li>
+    <li><b>分界点一：卷写满时，使用量约 1,500 GB 打平。</b>(U − 500) × $0.02 = $20，得出 U = 1,500 GB。
+      <ul>
+        <li>大于这个值，gp3a 更便宜，而且越大越省，节省比例的上限逼近 25%。</li>
+        <li>这正好对应 User Guide 的建议："Volumes larger than 1.5 TiB provisioned size: use gp3a"。</li>
+      </ul>
+      <span class="tag">由价格推导，与官方建议一致</span></li>
+    <li><b>分界点二：空闲空间超过约 250 GB，gp3a 更便宜。</b>使用量在 500 GB 以内时，gp3a 省下的就是空闲空间 × $0.08，打平点是 $20 ÷ $0.08 = 250 GB。
+      <ul>
+        <li>这对应 User Guide 的建议："more than 250 GiB of unused space typically: use gp3a"。</li>
+        <li>用得超过 500 GB 后，省下的就更多了，因为使用量还能享受 $0.06 的二档价。</li>
+      </ul>
+      <span class="tag">由价格推导，与官方建议一致</span></li>
+    <li><b>小于 250 GiB 的卷，永远选 gp3。</b>就算卷完全是空的，省下的最多也只有 250 × $0.08 = $20，抵不过 gp3a 多出的 $20 性能费。User Guide 原文："Volumes smaller than 250 GiB provisioned size: use gp3"。启动盘、临时盘也建议用 gp3。<span class="tag">User Guide</span></li>
+    <li><b>注意：IOPS、吞吐开多大，几乎不影响谁更划算。</b>两者在基线以上的单价完全相同，差价只来自"免费基线"和"存储"这两项。所以分界点基本只看容量和使用率。唯一例外是 gp3a 只需要 1,000～3,000 IOPS 的时候，多出的性能费会降到 $10～20，分界点会往下挪一点。<span class="tag">由价格推导</span></li>
+    <li><b>gp3a 能不能少收钱，取决于 TRIM。</b>从 gp3 改成 gp3a 时，TrimOnAttach 默认开启，但要<b>detach 再 attach 一次</b>才生效。只有操作系统对删掉的数据发出 TRIM（discard / fstrim），EBS 才会把这些块从账单里扣掉。不开 TRIM 的话，删掉的数据仍可能继续计费。<span class="tag">User Guide</span></li>
+    <li><b>功能上的限制：</b>
+      <ul>
+        <li>gp3a <b>不支持 Multi-AZ 卷</b>，需要 Multi-AZ 只能用 gp3。</li>
+        <li>其他规格和 gp3 一样：最大 64 TiB、80,000 IOPS、2,000 MiB/s，个位数毫秒延迟，AFR ≤ 0.2%。</li>
+        <li>gp3 改 gp3a 可以用 Elastic Volumes 在线完成，不中断实例。</li>
+      </ul>
+      <span class="tag">User Guide</span></li>
+    <li><b>存储层面的选型建议：</b>
+      <ul>
+        <li>数据库数据盘、日志盘这类"预留很多空间以后再长"的卷，以及数据量周期性涨落的卷，适合 gp3a。</li>
+        <li>小卷、启动盘、写得很满的中等容量卷（约 250 GiB～1.5 TiB）用 gp3。</li>
+        <li>对延迟敏感的，官方推荐 io2a（16 KiB I/O 平均延迟 &lt; 500 µs）。</li>
+        <li>批量判断用 AWS Compute Optimizer 的 EBS 建议。</li>
+      </ul>
+      <span class="tag">User Guide</span> <span class="tag guess">选型归纳含推测</span></li>
+  </ol>
+  <div class="src">
+    <b>口径说明：</b>
+    <ul>
+      <li>价格表按 GB-月计价，User Guide 的指引用 GiB；本计算器统一按"1 GiB ≈ 1 GB 计价单位"处理（我推测 AWS 实际按 GiB 计费，没有逐项核实）。</li>
+      <li>月成本按 730 小时整月预置计算，没包含快照和数据传输费用。</li>
+      <li>"实际使用量"指的是卷上被写入、且未被 TRIM 掉的块，不等于文件系统的 df 数值（我推测这两者有差异，没有实测）。</li>
+      <li>其他 Region 的价格可能不同。</li>
+    </ul>
+    <b>来源：</b>
+    <ul>
+      <li><a href="https://docs.aws.amazon.com/ebs/latest/userguide/general-purpose.html" target="_blank" rel="noopener noreferrer">Amazon EBS User Guide – General Purpose SSD volumes（gp3 / gp3a，含 "How to choose between gp3a and gp3 volumes"）</a></li>
+      <li><a href="https://aws.amazon.com/ebs/pricing/" target="_blank" rel="noopener noreferrer">Amazon EBS Pricing</a></li>
+      <li>AWS Price List API（AmazonEC2，volumeApiName = gp3 / gp3a，us-east-1 / us-east-2）：
+        <ul>
+          <li>gp3：$0.08/GB-月，IOPS 超过 3,000 的部分 $0.005/IOPS-月，吞吐超过 125 的部分 $0.04/MiB/s-月</li>
+          <li>gp3a：使用量 $0.08/GB-月（单卷 500 GB 以内）、$0.06/GB-月（单卷超过 500 GB 的部分），IOPS $0.005/IOPS-月，吞吐 $0.04/MiB/s-月</li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+</section>
+</main>
+<script>
+"use strict";
+const P={gp3S:0.08,gp3I:0.005,gp3T:0.04,aS1:0.08,aS2:0.06,aTier:500,aI:0.005,aT:0.04,freeI:3000,freeT:125,minI:1000,minT:125};
+const $=id=>document.getElementById(id);
+const pairs=[["S","nS"],["I","nI"],["T","nT"],["U","nU"]];
+function fmt(x){return "$"+x.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});}
+function gp3(S,I,T){const s=S*P.gp3S,i=Math.max(0,I-P.freeI)*P.gp3I,t=Math.max(0,T-P.freeT)*P.gp3T;return{s,i,t,tot:s+i+t};}
+function gp3a(used,I,T){const s=Math.min(used,P.aTier)*P.aS1+Math.max(0,used-P.aTier)*P.aS2,i=Math.max(I,P.minI)*P.aI,t=Math.max(T,P.minT)*P.aT;return{s,i,t,tot:s+i+t};}
+function el(tag,txt,cls){const e=document.createElement(tag);e.textContent=txt;if(cls)e.className=cls;return e;}
+function row(name,a,b,cls){const tr=document.createElement("tr");if(cls)tr.className=cls;tr.append(el("td",name),el("td",a),el("td",b));return tr;}
+function update(src){
+  pairs.forEach(([r,n])=>{ if(src===n){ $(r).value=$(n).value; } });
+  let S=+(src==="S"?$("S").value:$("nS").value)||1; S=Math.min(Math.max(S,1),65536);
+  const I=Math.min(Math.max(+$("I").value,1000),80000);
+  const T=Math.min(Math.max(+$("T").value,125),2000);
+  const u=Math.min(Math.max(+$("U").value,0),100);
+  if(src!=="nS")$("nS").value=S; if(src!=="nI")$("nI").value=I; if(src!=="nT")$("nT").value=T; if(src!=="nU")$("nU").value=u;
+  const used=S*u/100;
+  $("usedTxt").textContent=used.toLocaleString("en-US",{maximumFractionDigits:1})+" GiB";
+  const w=[];
+  if(I>S*500)w.push("gp3 的 IOPS 上限是 500 IOPS/GiB：当前容量最多 "+Math.min(80000,S*500).toLocaleString()+" IOPS（gp3a 的比例限制文档没写明，这里没校验）。");
+  if(T>I*0.25)w.push("gp3 的吞吐上限是 0.25 MiB/s per IOPS：当前 IOPS 最多 "+Math.min(2000,I*0.25)+" MiB/s。");
+  $("warn").textContent=w.join(" ");
+  const a=gp3(S,I,T),b=gp3a(used,I,T);
+  const tb=$("tb");tb.replaceChildren(
+    row("存储（gp3 按预置 / gp3a 按使用）",fmt(a.s),fmt(b.s)),
+    row("IOPS（gp3 免 3,000）",fmt(a.i),fmt(b.i)),
+    row("吞吐（gp3 免 125 MiB/s）",fmt(a.t),fmt(b.t)),
+    row("合计 / 月",fmt(a.tot),fmt(b.tot),"total"),
+    row("合计 / 年",fmt(a.tot*12),fmt(b.tot*12)));
+  const diff=a.tot-b.tot,pct=diff/a.tot*100,v=$("verdict");
+  v.replaceChildren();
+  if(Math.abs(diff)<0.005){v.className="verdict even";v.append(el("div","两者成本相同（正好在分界点上）","big"));}
+  else if(diff>0){v.className="verdict save";v.append(el("div","gp3a 便宜 "+pct.toFixed(1)+"%","big"),el("div","每月省 "+fmt(diff)+"，每年省 "+fmt(diff*12)+"（相对 gp3）","sub"));}
+  else{v.className="verdict lose";v.append(el("div","gp3a 贵 "+(-diff/a.tot*100).toFixed(1)+"%","big"),el("div","每月多 "+fmt(-diff)+"，换算成 gp3a 比 gp3 贵 "+(-diff/b.tot*100).toFixed(1)+"%（以 gp3a 为基准）","sub"));}
+  drawChart(I,T,S);
+}
+function drawChart(I,T,S){
+  const svg=$("chart"),W=560,H=220,pl=50,pr=10,pt=10,pb=30;const maxX=Math.max(4000,S*1.2);
+  const xs=[],ys=[];for(let k=0;k<=200;k++){const x=1+(maxX-1)*k/200;xs.push(x);ys.push(gp3(x,I,T).tot-gp3a(x,I,T).tot);}
+  const yMin=Math.min(...ys,-25),yMax=Math.max(...ys,10);
+  const X=x=>pl+(x/maxX)*(W-pl-pr),Y=y=>pt+(yMax-y)/(yMax-yMin)*(H-pt-pb);
+  const ns="http://www.w3.org/2000/svg";svg.replaceChildren();
+  const mk=(t,at)=>{const e=document.createElementNS(ns,t);for(const k in at)e.setAttribute(k,at[k]);svg.appendChild(e);return e;};
+  mk("line",{x1:pl,x2:W-pr,y1:Y(0),y2:Y(0),stroke:"#8899AA","stroke-dasharray":"4 3"});
+  mk("line",{x1:pl,x2:pl,y1:pt,y2:H-pb,stroke:"#CCD6E4"});
+  mk("path",{d:xs.map((x,k)=>(k?"L":"M")+X(x).toFixed(1)+" "+Y(ys[k]).toFixed(1)).join(" "),fill:"none",stroke:"#0067C5","stroke-width":2.5});
+  let be=null;for(let k=1;k<ys.length;k++){if(ys[k-1]<0&&ys[k]>=0){be=xs[k];break;}}
+  if(be){mk("line",{x1:X(be),x2:X(be),y1:pt,y2:H-pb,stroke:"#F58220","stroke-width":1.5});const t=mk("text",{x:X(be)+4,y:pt+14,fill:"#F58220","font-size":12});t.textContent="分界≈"+Math.round(be)+" GiB";}
+  mk("line",{x1:X(S),x2:X(S),y1:pt,y2:H-pb,stroke:"#2E9E5B","stroke-dasharray":"3 3"});
+  const tS=mk("text",{x:X(S)+4,y:H-pb-6,fill:"#2E9E5B","font-size":11});tS.textContent="当前容量";
+  for(const v of [yMin,0,yMax]){const t=mk("text",{x:pl-6,y:Y(v)+4,"text-anchor":"end",fill:"#5A6B82","font-size":11});t.textContent="$"+Math.round(v);}
+  for(let k=0;k<=4;k++){const x=maxX*k/4;const t=mk("text",{x:X(x),y:H-10,"text-anchor":"middle",fill:"#5A6B82","font-size":11});t.textContent=Math.round(x)+" GiB";}
+}
+pairs.forEach(([r,n])=>{$(r).addEventListener("input",()=>update(r));$(n).addEventListener("change",()=>update(n));});
+$("nS").value=1000;$("nI").value=3000;$("nT").value=125;$("nU").value=100;
+update();
+</script>
+</body>
+</html>
