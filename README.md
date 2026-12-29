@@ -21,6 +21,7 @@
 | **[s3-benchmark](./s3-benchmark/)** | S3 Standard vs Express One Zone；上传/下载工具集（预签名、Transfer Acceleration、CloudFront 签名 URL、分片） | 延迟 (4KB–8MB)、吞吐 (1GB multipart/range)、IOPS |
 | **[ebs-benchmark](./ebs-benchmark/)** | EBS 卷类型 (gp3 / io2 等) | IOPS、吞吐、延迟 (fio) |
 | **[ebs-multi-az-latency](./ebs-multi-az-latency/)** | EBS Multi-AZ 卷 vs 单 AZ gp3 写延迟对照 + 跨 AZ RTT 估算（Network Manager）+ Multi-AZ 限制清单 | 单AZ 0.88ms vs Multi-AZ 1.87ms，差 ~0.99ms ≈ AZ间 P50 RTT 1.0ms；写 IOPS QD8 打满 3000 |
+| **[agentcore-efs-access-point-isolation](./agentcore-efs-access-point-isolation/)** | AgentCore Runtime 挂 EFS access point 按用户隔离 + 停会话后新 Runtime 按 tag 重挂数据持久化（步骤/命令/文档引用） | 需执行角色策略 + EFS 文件系统策略双层才能隔离；角色需额外 DescribeMountTargets；挂载使新 session 首调用 +~4.7s |
 | **[ebs-gp3-vs-gp3a-cost-calculator](./ebs-gp3-vs-gp3a-cost-calculator/)** | EBS gp3 vs gp3a（Adaptive）月成本计算器（滑动条网页：容量/IOPS/吞吐/使用率） | gp3a 固定多付 ~$20 基线；写满 ~1,500 GB 打平、空闲 >250 GB 更省，最多省 ~25% |
 
 ### 🗄️ 高性能文件系统（HPC / Lustre）
