@@ -1,5 +1,7 @@
 # POSIX ACL 到 NFSv4 ACL 迁移工具
 
+**中文** | [English](./README_EN.md)
+
 从 Lustre (POSIX ACL) 迁移到 FSx for NetApp ONTAP (NFSv4 ACL) 的完整解决方案。
 
 ## 快速开始
