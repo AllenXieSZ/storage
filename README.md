@@ -36,6 +36,7 @@
 | **[fsx-lustre-ai-training-checkpoint](./fsx-lustre-ai-training-checkpoint/)** | 大模型预训练 × FSx Lustre 实测：512 rank DCP checkpoint 写入（同步/异步、条带）、EFA vs ENA 单客户端吞吐、1600 进程元数据风暴与元数据 IOPS 扩容、故障恢复读放大（换拓扑 / DP 副本重复读） |
 | **[fsx-lustre-efa-client-disconnect](./fsx-lustre-efa-client-disconnect/)** | 大规格 EFA FS（15 OSS）+ 大机型 EFA 客户端高并发写入断连（OST 全部 CONNECTING、fio D 状态）：错误信息、单变量排查、根因（单客户端并发 RPC = max_rpcs_in_flight × OST 数过高）与规避（`max_rpcs_in_flight=8`，48xl 写 46–64 GB/s） |
 | **[fsx-ontap-storage-efficiency-scan](./fsx-ontap-storage-efficiency-scan/)** | FSx ONTAP Storage Efficiency 存量数据实测：SE 后开时 inline 只处理新写入，存量数据需手动 `volume efficiency start -scan-old-data true` 才压缩/去重（含命令速查 + 实测节省数据） |
+| **[ACL_migration](./ACL_migration/)** | POSIX ACL → NFSv4 ACL 迁移工具：Lustre（POSIX ACL）迁到 FSx for NetApp ONTAP（NFSv4 ACL），支持所有权迁移、增量/断点续传、只迁目录、目录排除、多线程、SQLite 记录迁移状态（迁自 tzhu0704/ACL_migration，保留提交历史） |
 
 ### 📈 可观测性（Observability）
 | 项目 | 内容 |
